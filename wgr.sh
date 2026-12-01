@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.1.0"
+VERSION="1.2.0"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/
@@ -803,12 +803,14 @@ check_local() {
     local proto lp tip tp tag r
     while read -r proto lp tip tp tag; do
       [ "$tip" = UNRESOLVED ] && { _ck 1 "转发 $tag 目标无法解析" "检查域名解析"; continue; }
+      local disp=${tag#chain:}
+      [[ $tag == sys:ctlrelay-* ]] && disp="控制端中转接入"
       if [ "$proto" != udp ]; then
-        timeout 4 bash -c "exec 3<>/dev/tcp/$tip/$tp" 2>/dev/null; _ck $? "转发 ${tag#chain:} → $tip:$tp TCP 可达" "目标端口不通：检查下一跳是否已部署、其防火墙是否放行 TCP $tp"
+        timeout 4 bash -c "exec 3<>/dev/tcp/$tip/$tp" 2>/dev/null; _ck $? "转发 $disp → $tip:$tp TCP 可达" "目标端口不通：检查下一跳是否已部署、其防火墙是否放行 TCP $tp"
       else
         r=$(ping -c 2 -W 2 -q "$tip" 2>/dev/null | awk -F/ '/^rtt|^round/{printf "%.0f",$5}')
-        if [ -n "$r" ]; then ok "转发 ${tag#chain:} → $tip:$tp（UDP）下一跳在线，延迟 ${r}ms"
-        else warn "转发 ${tag#chain:} → $tip:$tp（UDP）下一跳不响应 ping（若是公网 IP 可能只是禁 ping）"; fi
+        if [ -n "$r" ]; then ok "转发 $disp → $tip:$tp（UDP）下一跳在线，延迟 ${r}ms"
+        else warn "转发 $disp → $tip:$tp（UDP）下一跳不响应 ping（若是公网 IP 可能只是禁 ping）"; fi
       fi
     done < "$BASE/run/resolved"
   fi
@@ -835,6 +837,9 @@ status_local() {
   echo "SYS $(cut -d. -f1 /proc/uptime) $(cut -d' ' -f1 /proc/loadavg) ${mem:-0}"
   echo "NOW $(date +%s)"
   echo "FWDON $(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)"
+  local ips
+  ips=$(ip -o -4 addr show scope global 2>/dev/null | awk '$2!="wgr0" && $2!="wgc0" && $2!~/^docker|^br-|^veth|^lo/{split($4,a,"/"); print a[1]}' | paste -sd' ' -)
+  [ -n "$ips" ] && echo "IPS $ips"
   local ifc
   for ifc in wgr0 wgc0; do
     if ip link show "$ifc" >/dev/null 2>&1; then
@@ -894,7 +899,7 @@ self_install() {
 # ============================================================
 #  控制端：拓扑数据模型
 # ============================================================
-NODE_KEYS="N_NAME N_ID N_MODE N_SSH_HOST N_SSH_PORT N_SSH_USER N_PUB N_WG N_WG_PORT N_WG_PRIV N_WG_PUB N_MTU N_EXIT_WG N_EXIT_WG_PORT N_EXIT_WG_PRIV N_EXIT_WG_PUB N_EXIT_SS N_SS_PORT N_SS_METHOD N_SS_KEY N_PROBE_PRIV N_PROBE_PUB N_AGENT_KEY"
+NODE_KEYS="N_NAME N_ID N_MODE N_SSH_HOST N_SSH_PORT N_SSH_USER N_PUB N_WG N_WG_PORT N_WG_PRIV N_WG_PUB N_MTU N_EXIT_WG N_EXIT_WG_PORT N_EXIT_WG_PRIV N_EXIT_WG_PUB N_EXIT_SS N_SS_PORT N_SS_METHOD N_SS_KEY N_PROBE_PRIV N_PROBE_PUB N_AGENT_KEY N_LAN N_RELAY_VIA N_RELAY_HOST N_RELAY_PORT N_SSH_JUMP"
 CHAIN_KEYS="C_NAME C_LABEL C_NODES C_HOPS C_PORT C_SVC C_ENTRY_ADDR C_MTU C_DNS"
 CLIENT_KEYS="K_NAME K_IP K_PRIV K_PUB K_PSK"
 
@@ -969,11 +974,26 @@ next_node_id() {
   for ((i = 1; i <= 250; i++)); do [[ $used == *" $i "* ]] || { echo $i; return; }; done
 }
 
-hop_ok() { # hop_ok A B wg|direct -> 0=可行
+peer_endpoint() { # peer_endpoint 本端 对端 -> 对端供本端拨号的 IP:Port（为空表示等待对端连入）
+  local x=$1 p=$2 port=${NV[$2.N_WG_PORT]}
+  if [ "${NV[$x.N_RELAY_VIA]}" = "$p" ]; then
+    if [ -n "${NV[$x.N_RELAY_HOST]}" ]; then echo "${NV[$x.N_RELAY_HOST]}:$port"; return; fi
+    if [ -n "${NV[$p.N_LAN]}" ]; then echo "${NV[$p.N_LAN]}:$port"; return; fi
+    if [ -n "${NV[$p.N_PUB]}" ]; then echo "${NV[$p.N_PUB]}:$port"; return; fi
+  elif [ "${NV[$p.N_RELAY_VIA]}" = "$x" ] || [ "${NV[$p.N_SSH_JUMP]}" = "$x" ]; then
+    if [ -n "${NV[$p.N_LAN]}" ]; then echo "${NV[$p.N_LAN]}:$port"; return; fi
+    if [ -n "${NV[$p.N_PUB]}" ]; then echo "${NV[$p.N_PUB]}:$port"; return; fi
+  elif [ -n "${NV[$p.N_PUB]}" ]; then
+    echo "${NV[$p.N_PUB]}:$port"; return
+  fi
+}
+
+hop_ok() { # hop_ok A B wg|direct|direct-lan -> 0=可行
   local a=$1 b=$2 t=$3
   case $t in
-    direct) [ -n "${NV[$b.N_PUB]}" ] ;;
-    wg) [ "${NV[$a.N_WG]}" = 1 ] && [ "${NV[$b.N_WG]}" = 1 ] && { [ -n "${NV[$a.N_PUB]}" ] || [ -n "${NV[$b.N_PUB]}" ]; } ;;
+    direct)     [ -n "${NV[$b.N_PUB]}" ] ;;
+    direct-lan) [ -n "${NV[$b.N_LAN]}" ] ;;
+    wg)         [ "${NV[$a.N_WG]}" = 1 ] && [ "${NV[$b.N_WG]}" = 1 ] && [ -n "$(peer_endpoint "$a" "$b")$(peer_endpoint "$b" "$a")" ] ;;
     *) return 1 ;;
   esac
 }
@@ -994,7 +1014,7 @@ chain_check() { # 输出错误信息；为空表示有效
   done
 }
 
-hop_label() { [ "$1" = wg ] && echo "WireGuard 隧道" || echo "iptables 直转"; }
+hop_label() { case $1 in wg) echo "WireGuard 隧道" ;; direct-lan) echo "iptables 内网/IX 直转" ;; *) echo "iptables 直转" ;; esac; }
 svc_label() { [ "$1" = wg ] && echo "WireGuard" || echo "SS2022"; }
 svc_port()  { [ "$2" = wg ] && echo "${NV[$1.N_EXIT_WG_PORT]}" || echo "${NV[$1.N_SS_PORT]}"; }
 
@@ -1013,6 +1033,7 @@ used_ports() { # 所有已占用端口（全局）
     [ "${NV[$n.N_WG]}" = 1 ] && echo "${NV[$n.N_WG_PORT]}"
     [ "${NV[$n.N_EXIT_WG]}" = 1 ] && echo "${NV[$n.N_EXIT_WG_PORT]}"
     [ "${NV[$n.N_EXIT_SS]}" = 1 ] && echo "${NV[$n.N_SS_PORT]}"
+    [ -n "${NV[$n.N_RELAY_PORT]}" ] && echo "${NV[$n.N_RELAY_PORT]}"
   done
   for c in "${CHAINS[@]}"; do echo "${CV[$c.C_PORT]}"; done
   for f in "$CTL"/forwards/*.list; do [ -e "$f" ] && awk '{print $2}' "$f"; done
@@ -1082,8 +1103,9 @@ compile_node() { # compile_node 节点 输出目录
         echo "PublicKey = ${NV[$p.N_WG_PUB]}"
         echo "PresharedKey = $(link_psk "$X" "$p")"
         echo "AllowedIPs = $BB_NET.${NV[$p.N_ID]}/32"
-        if [ -n "${NV[$p.N_PUB]}" ]; then
-          echo "Endpoint = ${NV[$p.N_PUB]}:${NV[$p.N_WG_PORT]}"
+        local ep; ep=$(peer_endpoint "$X" "$p")
+        if [ -n "$ep" ]; then
+          echo "Endpoint = $ep"
           echo "PersistentKeepalive = 25"
         fi
       done
@@ -1100,7 +1122,11 @@ compile_node() { # compile_node 节点 输出目录
     for ((j = 0; j < k; j++)); do
       [ "${ns[j]}" = "$X" ] || continue
       b=${ns[j+1]}
-      if [ "${hs[j]}" = wg ]; then th=$(bb_ip "$b"); else th=${NV[$b.N_PUB]}; fi
+      case ${hs[j]} in
+        wg)         th=$(bb_ip "$b") ;;
+        direct-lan) th=${NV[$b.N_LAN]} ;;
+        *)          th=${NV[$b.N_PUB]} ;;
+      esac
       if [ $((j + 1)) -eq $k ]; then tp=$(svc_port "$b" "${CV[$c.C_SVC]}"); else tp=${CV[$c.C_PORT]}; fi
       [ "${CV[$c.C_SVC]}" = wg ] && proto=udp || proto=both
       echo "$proto ${CV[$c.C_PORT]} $th $tp chain:$c" >> "$out/forwards"
@@ -1108,6 +1134,17 @@ compile_node() { # compile_node 节点 输出目录
   done
   if [ -f "$CTL/forwards/$X.list" ]; then
     awk 'NF>=5{print $1, $2, $3, $4, "fwd:"$5}' "$CTL/forwards/$X.list" >> "$out/forwards"
+  fi
+  # 控制端中转接入：为经本机中转的无公网 IP 被控端（如 IX 机）转发控制端 TCP 端口
+  if [ "${NV[$X.N_MODE]}" != local ] && srv_enabled; then
+    local m rp rseen=" "
+    for m in "${NODES[@]}"; do
+      [ "${NV[$m.N_MODE]}" = agent ] && [ "${NV[$m.N_RELAY_VIA]}" = "$X" ] || continue
+      rp=${NV[$m.N_RELAY_PORT]:-$SRV_PORT}
+      [[ $rseen == *" $rp "* ]] && continue
+      rseen+="$rp "
+      echo "tcp $rp $SRV_HOST $SRV_PORT sys:ctlrelay-$rp" >> "$out/forwards"
+    done
   fi
 
   # 落地：WireGuard 客户端接入（wgc0）
@@ -1170,15 +1207,23 @@ node_sync_state() { # 输出: synced | pending | never
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15
           -o ServerAliveCountMax=3 -o LogLevel=ERROR -o "ControlPath=/tmp/.wgr-ssh-%C")
 
-rsh() { # rsh 节点 命令（stdin 透传）；自动复用 SSH 连接以加快状态面板刷新
+ssh_proxy_cmd() { # 若节点配置了 SSH 跳板机（且跳板机本身为 SSH 节点），返回 ProxyCommand
+  local j=${NV[$1.N_SSH_JUMP]}
+  [ -n "$j" ] && [ "${NV[$j.N_MODE]}" = ssh ] && [ -n "${NV[$j.N_SSH_HOST]}" ] || return 0
+  local jh=${NV[$j.N_SSH_HOST]} jp=${NV[$j.N_SSH_PORT]:-22} ju=${NV[$j.N_SSH_USER]:-root}
+  printf 'ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -o LogLevel=ERROR -p %s %s@%s -W %%h:%%p' "$jp" "$ju" "$jh"
+}
+
+rsh() { # rsh 节点 命令（stdin 透传）；自动复用 SSH 连接，支持 SSH 跳板机
   local n=$1; shift
   local h=${NV[$n.N_SSH_HOST]} p=${NV[$n.N_SSH_PORT]:-22} u=${NV[$n.N_SSH_USER]:-root} cmd="$*"
   [ -z "$h" ] && return 255
   [ "$u" != root ] && cmd="sudo -n bash -c $(printf '%q' "$cmd")"
-  if ! ssh "${SSH_OPTS[@]}" -p "$p" -O check "$u@$h" >/dev/null 2>&1; then
-    ssh "${SSH_OPTS[@]}" -o ControlMaster=yes -o ControlPersist=180 -fN -p "$p" "$u@$h" </dev/null >/dev/null 2>&1 || return 255
+  local pc jopt=(); pc=$(ssh_proxy_cmd "$n"); [ -n "$pc" ] && jopt=(-o "ProxyCommand=$pc")
+  if ! ssh "${SSH_OPTS[@]}" "${jopt[@]}" -p "$p" -O check "$u@$h" >/dev/null 2>&1; then
+    ssh "${SSH_OPTS[@]}" "${jopt[@]}" -o ControlMaster=yes -o ControlPersist=180 -fN -p "$p" "$u@$h" </dev/null >/dev/null 2>&1 || return 255
   fi
-  ssh "${SSH_OPTS[@]}" -o ControlMaster=no -p "$p" "$u@$h" "$cmd"
+  ssh "${SSH_OPTS[@]}" "${jopt[@]}" -o ControlMaster=no -p "$p" "$u@$h" "$cmd"
 }
 ssh_test() { rsh "$1" true </dev/null >/dev/null 2>&1; }
 
@@ -1187,11 +1232,17 @@ ssh_setup_key() { # ssh_setup_key 节点
   need_cmds ssh:ssh ssh-keygen:ssh || return 1
   mkdir -p ~/.ssh && chmod 700 ~/.ssh
   [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519 -q -C "wgrelay@$(hostname)"
-  info "即将把本机公钥写入 $u@$h:$p，请按提示输入该服务器的 SSH 密码（仅此一次）"
-  if has ssh-copy-id; then
+  local pc jopt=(); pc=$(ssh_proxy_cmd "$n")
+  if [ -n "$pc" ]; then
+    jopt=(-o "ProxyCommand=$pc")
+    info "将通过跳板机 ${NV[$n.N_SSH_JUMP]} 写入公钥到 $u@$h:$p，请按提示输入密码（仅此一次）"
+  else
+    info "即将把本机公钥写入 $u@$h:$p，请按提示输入该服务器的 SSH 密码（仅此一次）"
+  fi
+  if has ssh-copy-id && [ -z "$pc" ]; then
     ssh-copy-id -i ~/.ssh/id_ed25519.pub -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -p "$p" "$u@$h" </dev/tty
   else
-    ssh -o StrictHostKeyChecking=accept-new -p "$p" "$u@$h" \
+    ssh "${jopt[@]}" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -p "$p" "$u@$h" \
       'umask 077; mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys' < ~/.ssh/id_ed25519.pub
   fi
   if ssh_test "$n"; then ok "SSH 免密登录 $n 成功"; return 0; else err "SSH 免密登录仍失败"; return 1; fi
@@ -1221,11 +1272,15 @@ manual_short() { # 已手动上传脚本时使用的短命令
   printf '%s _import %s\n' "$BIN" "$(tar -C "$1" -czf - . | base64 | tr -d '\n')"
 }
 show_manual() { # show_manual 节点 配置包目录
-  warn "$1 是手动节点：请登录该机器，以 root 粘贴执行下面整行命令（会自动尝试控制端/GitHub/CDN/镜像下载脚本）："
+  local b64 target
+  b64=$(tar -C "$2" -czf - . | base64 | tr -d '\n')
+  target=${NV[$1.N_LAN]:-${NV[$1.N_PUB]:-<$1的内网IP>}}
+  warn "$1 是手动节点：请登录该机器，以 root 粘贴执行下面整行命令（自动尝试控制端/GitHub/CDN/镜像下载脚本）："
   echo; printf '%s\n' "${GRN}$(manual_command "$2")${RST}"; echo
-  info "若该机器完全无法下载：先用 SFTP 把 wgr.sh 上传为 $BIN（chmod +x），再只执行下面这条："
-  printf '%s\n' "${DIM}$(manual_short "$2")${RST}"
-  info "命令包含私钥，请勿泄露。更推荐把该节点改为「被控端接入」模式：只需执行一次，以后自动同步。"
+  info "若 $1 是无公网 IP 且完全无法联网下载的 IX 机器，可直接在前置机上执行这一行（直接通过 SSH 把脚本与配置推给 $1）："
+  printf '%s\n' "${CYN}ssh root@${target} 'cat > $BIN && chmod +x $BIN && $BIN _import $b64' < $BIN${RST}"; echo
+  info "若已用 SFTP 上传脚本为 $BIN，只需在 $1 上执行：${DIM}$BIN _import $b64${RST}"
+  info "更推荐把 $1 改为「被控端接入（经前置机中转）」模式：只需执行一次，以后自动同步、实时看状态。"
 }
 
 deploy_node() { # deploy_node 节点
@@ -1502,19 +1557,118 @@ agent_wait() { # agent_wait 节点... —— 等待被控端拉取并应用；�
   [ ${#AGENT_FAILED[@]} -eq 0 ]
 }
 
-join_command() { # 被控端一次性接入命令（只访问控制端）
+node_agent_url() { # node_agent_url 节点 -> 节点实际访问控制端的地址（直连或经前置机中转）
+  local n=$1; srv_load
+  if [ -n "${NV[$n.N_RELAY_VIA]}" ] && [ -n "${NV[$n.N_RELAY_HOST]}" ]; then
+    echo "http://${NV[$n.N_RELAY_HOST]}:${NV[$n.N_RELAY_PORT]:-$SRV_PORT}"
+  else
+    srv_url
+  fi
+}
+
+join_command() { # 被控端一次性接入命令（只访问控制端或其前置中转机）
   local n=$1 url sha
-  url=$(srv_url); serve_sync_script
+  url=$(node_agent_url "$n"); serve_sync_script
   sha=$(sha256sum "$CTL/serve/wgr.sh" | cut -c1-64)
   printf 'curl -fsSL %s/w -o /tmp/wgr.sh && echo "%s  /tmp/wgr.sh" | sha256sum -c --quiet && install -m 755 /tmp/wgr.sh %s && rm -f /tmp/wgr.sh && %s join %s %s\n' \
     "$url" "$sha" "$BIN" "$BIN" "$url" "${NV[$n.N_AGENT_KEY]}"
 }
 show_join() {
-  local n=$1; srv_load
-  echo; echo "在 ${BLD}$n${RST} 上以 root 执行下面这一条命令（只访问控制端，${BLD}不需要 GitHub、不需要 SSH${RST}）："; echo
-  printf '%s\n' "${GRN}$(join_command "$n")${RST}"; echo
+  local n=$1 url via rp; srv_load
+  url=$(node_agent_url "$n"); via=${NV[$n.N_RELAY_VIA]}; rp=${NV[$n.N_RELAY_PORT]:-$SRV_PORT}
+  echo
+  if [ -n "$via" ]; then
+    echo "在 ${BLD}$n${RST} 上以 root 执行下面这一条命令（经前置机 ${BLD}$via${RST} 中转接入，${BLD}无需公网 IP、无需 GitHub、无需 SSH${RST}）："
+  else
+    echo "在 ${BLD}$n${RST} 上以 root 执行下面这一条命令（只访问控制端，${BLD}不需要 GitHub、不需要 SSH${RST}）："
+  fi
+  echo; printf '%s\n' "${GRN}$(join_command "$n")${RST}"; echo
   info "只需执行一次。之后控制端的任何修改都会在 30 秒内自动同步到 $n，状态面板也能看到它的实时状态。"
-  info "前提：$n 能访问 $(srv_url)（控制端云防火墙需放行 TCP $SRV_PORT）。密钥属于敏感信息，请勿泄露。"
+  if [ -n "$via" ]; then
+    if [ "${NV[$via.N_MODE]}" = local ]; then
+      info "前提：$n 能访问本机 $url（请确保本机内网/安全组放行 TCP $SRV_PORT）。密钥属于敏感信息，请勿泄露。"
+    else
+      info "前提：前置机 $via 已同步最新规则，且 $n 能访问 $url（若 $via 安全组过滤内网流量，请放行 TCP $rp）。密钥属于敏感信息，请勿泄露。"
+    fi
+  else
+    info "前提：$n 能访问 $url（控制端云防火墙需放行 TCP $SRV_PORT）。密钥属于敏感信息，请勿泄露。"
+  fi
+}
+
+node_ips_hint() { # 读取某节点已知的内网/本机 IP 列表
+  local n=$1 ips=""
+  if [ "${NV[$n.N_MODE]}" = local ]; then
+    ips=$(ip -o -4 addr show scope global 2>/dev/null | awk '$2!="wgr0" && $2!="wgc0" && $2!~/^docker|^br-|^veth|^lo/{split($4,a,"/"); print a[1]}' | paste -sd' ' -)
+  elif [ -f "$CTL/state/$n.ips" ]; then
+    ips=$(cat "$CTL/state/$n.ips")
+  elif [ "${NV[$n.N_MODE]}" = agent ]; then
+    ips=$(agent_status "$n" 2>/dev/null | awk '$1=="IPS"{$1=""; sub(/^ /,""); print}')
+    [ -n "$ips" ] && { mkdir -p "$CTL/state"; echo "$ips" > "$CTL/state/$n.ips"; }
+  fi
+  [ -n "${NV[$n.N_LAN]}" ] && [[ " $ips " != *" ${NV[$n.N_LAN]} "* ]] && ips="${NV[$n.N_LAN]} $ips"
+  echo "${ips# }"
+}
+
+ask_agent_relay() { # 设置 N_RELAY_VIA / N_RELAY_HOST / N_RELAY_PORT（调用前已 load_all）
+  srv_load
+  local cands=() n
+  for n in "${NODES[@]}"; do [ "$n" != "${N_NAME:-}" ] && cands+=("$n"); done
+  if [ ${#cands[@]} -eq 0 ]; then N_RELAY_VIA=""; N_RELAY_HOST=""; N_RELAY_PORT=""; return 0; fi
+  echo "  这台机器如何连接控制端（$(srv_url)）？"
+  echo "   1) 直接连接控制端（该机器能直连 $(srv_url) 时选这个）"
+  echo "   2) ${BLD}通过已有前置机中转接入${RST}（无公网 IP / 仅能连前置机的 IX 机器选这个！）"
+  local m d=1; [ -n "${N_RELAY_VIA:-}" ] && d=2
+  ask m "请选择" "$d"
+  if [ "$m" != 2 ]; then N_RELAY_VIA=""; N_RELAY_HOST=""; N_RELAY_PORT=""; return 0; fi
+  echo "  选择作为接入中转的前置机："
+  local i=1 ips desc
+  for n in "${cands[@]}"; do
+    ips=$(node_ips_hint "$n")
+    desc="公网:${NV[$n.N_PUB]:-无}"; [ -n "$ips" ] && desc+="  本机/内网IP: $ips"
+    printf '   %s) %s  %s\n' "$i" "$(pad "$n" 12)" "${DIM}$desc${RST}"
+    i=$((i + 1))
+  done
+  local pick; ask pick "请选择前置机（序号）" 1
+  if ! [[ $pick =~ ^[0-9]+$ ]] || [ "$pick" -lt 1 ] || [ "$pick" -gt ${#cands[@]} ]; then
+    err "无效选择，已回退为直连控制端"; N_RELAY_VIA=""; N_RELAY_HOST=""; N_RELAY_PORT=""; return 0
+  fi
+  local via=${cands[$((pick - 1))]}
+  N_RELAY_VIA=$via
+  ips=$(node_ips_hint "$via")
+  local def_h=${N_RELAY_HOST:-}
+  if [ -z "$def_h" ]; then
+    def_h=${NV[$via.N_LAN]:-}
+    if [ -z "$def_h" ] && [ -n "$ips" ]; then
+      local ip_c
+      for ip_c in $ips; do
+        [ "$ip_c" = "${NV[$via.N_PUB]}" ] && continue
+        if [[ $ip_c =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; then
+          def_h=$ip_c; break
+        fi
+      done
+      [ -z "$def_h" ] && def_h=${ips%% *}
+    fi
+    [ -z "$def_h" ] && def_h=${NV[$via.N_PUB]}
+  fi
+  echo "  ${DIM}填写无公网 IP 机器访问 $via 时使用的 IP（例如 $via 的内网/IX IP${ips:+，检测到: $ips}）${RST}"
+  ask N_RELAY_HOST "访问 $via 的地址（内网/IX IP 或公网 IP）" "$def_h"
+  if [ "${NV[$via.N_MODE]}" = local ]; then
+    N_RELAY_PORT=$SRV_PORT
+  else
+    local def_p=${N_RELAY_PORT:-$SRV_PORT} a
+    while :; do
+      ask a "在 $via 上用于中转接入的 TCP 端口" "$def_p"
+      valid_port "$a" && break; err "端口无效"
+    done
+    N_RELAY_PORT=$a
+  fi
+}
+
+sync_relay_if_needed() { # sync_relay_if_needed 节点 —— 若该节点经非本机前置机中转，先同步前置机
+  local n=$1 via=${NV[$1.N_RELAY_VIA]}
+  [ -n "$via" ] && [ "${NV[$via.N_MODE]}" != local ] || return 0
+  info "正在先同步前置机 ${BLD}$via${RST} 以开启中转接入端口 ${NV[$n.N_RELAY_PORT]:-$SRV_PORT}..."
+  deploy_node "$via"
 }
 
 # ============================================================
@@ -1522,17 +1676,20 @@ show_join() {
 # ============================================================
 fw_ports() { # fw_ports 节点 -> 每行: 协议 端口 说明
   local X=$1 c ns hs k j o lbl proto dialers=() seen=" "
-  if [ -n "${NV[$X.N_PUB]}" ] && [ "${NV[$X.N_WG]}" = 1 ]; then
+  if [ "${NV[$X.N_WG]}" = 1 ]; then
     for c in "${CHAINS[@]}"; do
       [ -n "${CHAIN_ERR[$c]}" ] && continue
       read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
       for ((j = 0; j < ${#hs[@]}; j++)); do
         [ "${hs[j]}" = wg ] || continue
         o=""; [ "${ns[j]}" = "$X" ] && o=${ns[j+1]}; [ "${ns[j+1]}" = "$X" ] && o=${ns[j]}
-        [ -n "$o" ] && [[ $seen != *" $o "* ]] && { seen+="$o "; dialers+=("$o"); }
+        [ -n "$o" ] && [ -n "$(peer_endpoint "$o" "$X")" ] && [[ $seen != *" $o "* ]] && { seen+="$o "; dialers+=("$o"); }
       done
     done
-    [ ${#dialers[@]} -gt 0 ] && echo "UDP ${NV[$X.N_WG_PORT]} WireGuard骨干（供 ${dialers[*]} 连入）"
+    if [ ${#dialers[@]} -gt 0 ]; then
+      if [ -n "${NV[$X.N_PUB]}" ]; then echo "UDP ${NV[$X.N_WG_PORT]} WireGuard骨干（供 ${dialers[*]} 连入）"
+      else echo "UDP ${NV[$X.N_WG_PORT]} WireGuard骨干（仅内网/IX：供 ${dialers[*]} 连入）"; fi
+    fi
   fi
   for c in "${CHAINS[@]}"; do
     [ -n "${CHAIN_ERR[$c]}" ] && continue
@@ -1543,8 +1700,10 @@ fw_ports() { # fw_ports 节点 -> 每行: 协议 端口 说明
       [ "${ns[j]}" = "$X" ] || continue
       if [ $j -eq 0 ] && [ $k -gt 0 ]; then echo "$proto ${CV[$c.C_PORT]} 链路「$lbl」入口（Surge 连入）"
       elif [ $j -gt 0 ] && [ $j -lt $k ] && [ "${hs[j-1]}" = direct ]; then echo "$proto ${CV[$c.C_PORT]} 链路「$lbl」中转（${ns[j-1]} 直转连入）"
+      elif [ $j -gt 0 ] && [ $j -lt $k ] && [ "${hs[j-1]}" = direct-lan ]; then echo "$proto ${CV[$c.C_PORT]} 链路「$lbl」中转（仅内网/IX：${ns[j-1]} 直转连入）"
       elif [ $j -eq $k ] && [ $k -eq 0 ]; then echo "$proto $(svc_port "$X" "${CV[$c.C_SVC]}") 链路「$lbl」落地（Surge 直连）"
       elif [ $j -eq $k ] && [ "${hs[j-1]}" = direct ]; then echo "$proto $(svc_port "$X" "${CV[$c.C_SVC]}") 链路「$lbl」落地（${ns[j-1]} 直转连入）"
+      elif [ $j -eq $k ] && [ "${hs[j-1]}" = direct-lan ]; then echo "$proto $(svc_port "$X" "${CV[$c.C_SVC]}") 链路「$lbl」落地（仅内网/IX：${ns[j-1]} 直转连入）"
       fi
     done
   done
@@ -1552,6 +1711,14 @@ fw_ports() { # fw_ports 节点 -> 每行: 协议 端口 说明
     awk '{p=toupper($1); if(p=="BOTH")p="TCP+UDP"; print p, $2, "普通转发 → " $3 ":" $4}' "$CTL/forwards/$X.list"
   fi
   if [ "${NV[$X.N_MODE]}" = local ] && srv_enabled; then echo "TCP $SRV_PORT 控制端接入服务（被控端拉取配置）"; fi
+  if [ "${NV[$X.N_MODE]}" != local ] && srv_enabled; then
+    local m rp; declare -A rby=()
+    for m in "${NODES[@]}"; do
+      [ "${NV[$m.N_MODE]}" = agent ] && [ "${NV[$m.N_RELAY_VIA]}" = "$X" ] || continue
+      rp=${NV[$m.N_RELAY_PORT]:-$SRV_PORT}; rby[$rp]+="$m "
+    done
+    for rp in "${!rby[@]}"; do echo "TCP $rp 控制端中转接入（供 ${rby[$rp]% } 经本机连入控制端）"; done
+  fi
 }
 
 show_fw_checklist() {
@@ -1562,7 +1729,8 @@ show_fw_checklist() {
   local n lines proto port desc
   for n in "${NODES[@]}"; do
     lines=$(fw_ports "$n")
-    echo; printf '  %s %s\n' "${BLD}▸ $n${RST}" "${DIM}(${NV[$n.N_PUB]:-无公网入口})${RST}"
+    local addr="${NV[$n.N_PUB]:-无公网入口}"; [ -n "${NV[$n.N_LAN]}" ] && addr+=" / IX:${NV[$n.N_LAN]}"
+    echo; printf '  %s %s\n' "${BLD}▸ $n${RST}" "${DIM}($addr)${RST}"
     if [ -z "$lines" ]; then echo "     ${GRN}无需放行任何入站端口${RST}"; continue; fi
     while read -r proto port desc; do printf '     %s %s %s\n' "$(pad "$proto" 8)" "$(pad "$port" 6)" "${DIM}$desc${RST}"; done <<<"$lines"
   done
@@ -1614,7 +1782,7 @@ chain_test() { # chain_test 链路 -> 0 通过
   h=$(chain_host "$c"); p=$(chain_port "$c"); via="模拟 Surge 连接 $h:$p"
   if [ "$ln" = "$entry" ] && [ $k -gt 0 ]; then
     b=${ns[1]}
-    if [ "${hs[0]}" = wg ]; then h=$(bb_ip "$b"); else h=${NV[$b.N_PUB]}; fi
+    case ${hs[0]} in wg) h=$(bb_ip "$b") ;; direct-lan) h=${NV[$b.N_LAN]} ;; *) h=${NV[$b.N_PUB]} ;; esac
     if [ $k -eq 1 ]; then p=$(svc_port "$b" "$svc"); else p=${CV[$c.C_PORT]}; fi
     via="控制端就是入口（本机发出的流量不经过本机转发规则），从第一跳开始测试 $h:$p"
   elif [ "$ln" = "$exit" ] && [ $k -eq 0 ]; then h=127.0.0.1
@@ -1655,7 +1823,7 @@ chain_diagnose() { # chain_diagnose 链路 入口计数(前) 入口计数(后)
     if [ -z "${S[$n.ok]}" ]; then
       case ${NV[$n.N_MODE]} in
         manual) hints+=("$n 是手动节点，控制端看不到它的状态：请在 $n 上执行 ${BLD}wgr check${RST} 自检；并确认已执行过最新的部署命令（改动后需要重新粘贴）") ;;
-        agent)  hints+=("$n 被控端未在线上报：请在 $n 上执行 ${BLD}wgr check${RST}，确认能访问 $(srv_url)") ;;
+        agent)  hints+=("$n 被控端未在线上报：请在 $n 上执行 ${BLD}wgr check${RST}，确认能访问 $(node_agent_url "$n")$([ -n "${NV[$n.N_RELAY_VIA]}" ] && echo "（前置机 ${NV[$n.N_RELAY_VIA]} 需同步且放行 TCP ${NV[$n.N_RELAY_PORT]:-$SRV_PORT}）")") ;;
         ssh)    hints+=("无法 SSH 获取 $n 的状态（SSH 不通或尚未部署）") ;;
         *)      hints+=("本机节点 $n 尚未部署") ;;
       esac
@@ -1675,10 +1843,15 @@ chain_diagnose() { # chain_diagnose 链路 入口计数(前) 入口计数(后)
       st=$(hs_state "${hsv:-0}" "$obs_now")
       if [ "$st" = dead ]; then
         lst=()
-        [ -n "${NV[$b.N_PUB]}" ] && lst+=("$b 放行 UDP ${NV[$b.N_WG_PORT]}（$a 主动连接它）")
-        [ -n "${NV[$a.N_PUB]}" ] && lst+=("$a 放行 UDP ${NV[$a.N_WG_PORT]}（$b 主动连接它）")
-        hints+=("$a ⇄ $b 的 WireGuard 隧道没有握手：请在云防火墙确认 $(IFS='/'; echo "${lst[*]}")；两端都需已部署最新配置")
+        local ep1 ep2; ep1=$(peer_endpoint "$a" "$b"); ep2=$(peer_endpoint "$b" "$a")
+        [ -n "$ep1" ] && lst+=("$b 放行 UDP ${ep1##*:}（$a 连接 $ep1）")
+        [ -n "$ep2" ] && lst+=("$a 放行 UDP ${ep2##*:}（$b 连接 $ep2）")
+        hints+=("$a ⇄ $b 的 WireGuard 隧道没有握手：请确认 $(IFS='/'; echo "${lst[*]}")；两端都需已部署最新配置")
       fi
+    elif [ "${hs[j]}" = direct-lan ]; then
+      [ "${CV[$c.C_SVC]}" = wg ] && proto=UDP || proto=TCP+UDP
+      [ $((j + 1)) -eq $k ] && port=$(svc_port "$b" "${CV[$c.C_SVC]}") || port=${CV[$c.C_PORT]}
+      hints+=("$a → $b 为内网/IX 直转：请确认 $a 能访问 $b 的内网/IX 地址 ${NV[$b.N_LAN]}:$port（$proto）")
     else
       [ "${CV[$c.C_SVC]}" = wg ] && proto=UDP || proto=TCP+UDP
       [ $((j + 1)) -eq $k ] && port=$(svc_port "$b" "${CV[$c.C_SVC]}") || port=${CV[$c.C_PORT]}
@@ -1737,7 +1910,13 @@ show_offline_help() {
      若都无法下载：先 SFTP 上传 wgr.sh 为 /usr/local/bin/wgr 并 chmod +x，再执行导出的短命令
      /usr/local/bin/wgr _import <配置包>
 
-  ${BLD}④ 自定义加速前缀${RST}（对脚本与 shadowsocks-rust 下载都生效）
+  ${BLD}④ 无公网 IP 的 IX 机器（仅能从前置机 SSH 登录）${RST}
+     • ${BLD}推荐${RST}：添加节点选「无需 SSH（被控端接入）」→「通过前置机中转接入」，选前置机（如 cn）及其内网/IX IP。
+       前置机会自动中转控制端端口，IX 机只需执行一次接入命令，全程无需公网 IP、无需 GitHub、无需 SSH！
+     • ${BLD}替代 1${RST}：把控制端直接建在前置机（如腾讯云 BGP）上，直接 SSH 或内网接入 IX。
+     • ${BLD}替代 2${RST}：使用 SSH 跳板机（添加 SSH 节点时选前置机作跳板）或手动模式生成的「前置机一键 SSH 推送命令」。
+
+  ${BLD}⑤ 自定义加速前缀${RST}（对脚本与 shadowsocks-rust 下载都生效）
      export WGR_GH_PROXY=https://你的加速域名/   然后再运行 wgr
 EOF
   if srv_enabled; then
@@ -1875,16 +2054,26 @@ mode_label() { case $1 in local) echo "本机" ;; ssh) echo "SSH" ;; agent) echo
 
 print_nodes() {
   if [ ${#NODES[@]} -eq 0 ]; then echo "  ${DIM}（暂无节点）${RST}"; return; fi
-  printf '  %s%s%s%s%s%s%s\n' "$BLD" "$(pad ID 4)" "$(pad 名称 12)" "$(pad 管理 7)" "$(pad 公网入口 22)" "$(pad WireGuard 13)" "落地服务$RST"
-  local n wg ex pub
+  printf '  %s%s%s%s%s%s%s\n' "$BLD" "$(pad ID 4)" "$(pad 名称 12)" "$(pad 管理 13)" "$(pad '公网 / IX入口' 24)" "$(pad WireGuard 13)" "落地服务$RST"
+  local n wg ex pub ml
   for n in "${NODES[@]}"; do
-    pub=${NV[$n.N_PUB]:-${DIM}无公网入口${RST}}
+    ml=$(mode_label "${NV[$n.N_MODE]}")
+    [ "${NV[$n.N_MODE]}" = agent ] && [ -n "${NV[$n.N_RELAY_VIA]}" ] && ml+="→${NV[$n.N_RELAY_VIA]}"
+    [ "${NV[$n.N_MODE]}" = ssh ] && [ -n "${NV[$n.N_SSH_JUMP]}" ] && ml+="↗${NV[$n.N_SSH_JUMP]}"
+    if [ -n "${NV[$n.N_PUB]}" ]; then
+      pub=${NV[$n.N_PUB]}
+      [ -n "${NV[$n.N_LAN]}" ] && pub+=" ${DIM}(IX)${RST}"
+    elif [ -n "${NV[$n.N_LAN]}" ]; then
+      pub="${CYN}IX:${NV[$n.N_LAN]}${RST}"
+    else
+      pub="${DIM}无公网入口${RST}"
+    fi
     [ "${NV[$n.N_WG]}" = 1 ] && wg="${GRN}✓${RST} :${NV[$n.N_WG_PORT]}" || wg="${DIM}✗ 不部署${RST}"
     ex=""
     [ "${NV[$n.N_EXIT_WG]}" = 1 ] && ex+="WG:${NV[$n.N_EXIT_WG_PORT]} "
     [ "${NV[$n.N_EXIT_SS]}" = 1 ] && ex+="SS:${NV[$n.N_SS_PORT]}"
-    printf '  %s%s%s%s%s%s\n' "$(pad "${NV[$n.N_ID]}" 4)" "$(pad "$n" 12)" "$(pad "$(mode_label "${NV[$n.N_MODE]}")" 7)" \
-      "$(pad "$pub" 22)" "$(pad "$wg" 13)" "${ex:-${DIM}-${RST}}"
+    printf '  %s%s%s%s%s%s\n' "$(pad "${NV[$n.N_ID]}" 4)" "$(pad "$n" 12)" "$(pad "$ml" 13)" \
+      "$(pad "$pub" 24)" "$(pad "$wg" 13)" "${ex:-${DIM}-${RST}}"
   done
 }
 
@@ -1893,7 +2082,11 @@ chain_path_plain() { # 链路示意图（静态）
   read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
   s="${DIM}Surge${RST} ─► ${BLD}${ns[0]}${RST}"
   for ((j = 0; j < ${#hs[@]}; j++)); do
-    if [ "${hs[j]}" = wg ]; then s+=" ${GRN}══WG══►${RST} "; else s+=" ${CYN}──直转──►${RST} "; fi
+    case ${hs[j]} in
+      wg)         s+=" ${GRN}══WG══►${RST} " ;;
+      direct-lan) s+=" ${YLW}──IX直转──►${RST} " ;;
+      *)          s+=" ${CYN}──直转──►${RST} " ;;
+    esac
     s+="${BLD}${ns[j+1]}${RST}"
   done
   s+=" ⇒ 🌐"
@@ -1930,7 +2123,7 @@ show_topology() {
   echo; echo "${BLD}链路${RST}"; print_chains
   echo; echo "${BLD}普通端口转发${RST}"; print_forwards
   echo
-  echo "${DIM}图例：══WG══► WireGuard 加密隧道（可穿透无公网入口机器）  ──直转──► iptables 直接转发（零额外开销）${RST}"
+  echo "${DIM}图例：══WG══► WireGuard 加密隧道   ──直转──► 公网 iptables 直转   ──IX直转──► 内网/IX iptables 直转${RST}"
 }
 
 # ============================================================
@@ -2002,12 +2195,23 @@ ask_exit() { # 设置 N_EXIT_*
   fi
 }
 
+ask_lan() { # 可选内网/IX 地址 -> N_LAN
+  local a def=${1:-}
+  while :; do
+    echo "  ${DIM}内网/IX 地址 = 前置机能直连该机器的私网/IX IP（例如从腾讯云 SSH 登录 IX 用的 IP）；不需要可填 0 或直接回车${RST}"
+    ask a "内网/IX 地址（可选）" "${def:-0}"
+    case $a in ""|0|none|no|无) N_LAN=""; return ;; esac
+    [[ $a == *:* ]] && { err "暂不支持 IPv6，请填写 IPv4 或域名"; continue; }
+    N_LAN=$a; return
+  done
+}
+
 ask_wg() {
   local d=y; [ "${N_WG:-1}" = 0 ] && d=n
-  if [ -z "$N_PUB" ]; then
-    info "该机器没有公网入口，必须通过 WireGuard 主动连出去与其他机器组网，已自动开启 WireGuard"
+  if [ -z "$N_PUB" ] && [ -z "$N_LAN" ]; then
+    info "该机器既无公网入口也无内网/IX 地址，必须通过 WireGuard 主动连出去组网，已自动开启 WireGuard"
     N_WG=1
-  elif yesno "在该机器部署 WireGuard？（用于机器之间建立加密隧道；选否则只能使用 iptables 直转）" "$d"; then
+  elif yesno "在该机器部署 WireGuard？（用于机器之间建立加密隧道；选否则使用 iptables 直转）" "$d"; then
     N_WG=1
   else
     N_WG=0
@@ -2020,8 +2224,20 @@ ask_wg() {
 }
 
 ask_ssh() {
-  local a
-  ask N_SSH_HOST "SSH 地址（IP/域名）" "$N_SSH_HOST"
+  local a jumps=() n
+  for n in "${NODES[@]}"; do [ "$n" != "${N_NAME:-}" ] && [ "${NV[$n.N_MODE]}" = ssh ] && jumps+=("$n"); done
+  if [ ${#jumps[@]} -gt 0 ]; then
+    if yesno "是否通过已有 SSH 节点作为跳板机登录？（无公网 IP 的 IX 机器选 y）" "$([ -n "${N_SSH_JUMP:-}" ] && echo y || echo n)"; then
+      local i=1; for n in "${jumps[@]}"; do echo "   $i) $n (${NV[$n.N_SSH_USER]}@${NV[$n.N_SSH_HOST]}:${NV[$n.N_SSH_PORT]})"; i=$((i + 1)); done
+      ask a "选择跳板机（序号）" 1
+      if [[ $a =~ ^[0-9]+$ ]] && [ "$a" -ge 1 ] && [ "$a" -le ${#jumps[@]} ]; then N_SSH_JUMP=${jumps[$((a - 1))]}; else N_SSH_JUMP=""; fi
+    else
+      N_SSH_JUMP=""
+    fi
+  else
+    N_SSH_JUMP=""
+  fi
+  ask N_SSH_HOST "SSH 地址（IP/域名，IX 机填内网/IX IP）" "$N_SSH_HOST"
   ask a "SSH 端口" "${N_SSH_PORT:-22}"; valid_port "$a" && N_SSH_PORT=$a || N_SSH_PORT=22
   ask N_SSH_USER "SSH 用户（非 root 需配置免密 sudo）" "${N_SSH_USER:-root}"
 }
@@ -2051,10 +2267,10 @@ node_add() {
   case $m in
     1) N_MODE=local; N_SSH_PORT=$(ss -tlnp 2>/dev/null | awk '/sshd/{split($4,a,":"); print a[length(a)]; exit}')
        info "正在检测本机公网 IPv4..."; detected=$(detect_pub_local) ;;
-    3) N_MODE=agent; server_ensure || return 1; N_AGENT_KEY=$(gen_key) ;;
+    3) N_MODE=agent; server_ensure || return 1; N_AGENT_KEY=$(gen_key); ask_agent_relay ;;
     4) N_MODE=manual ;;
     *) N_MODE=ssh; ask_ssh
-       NV[$N_NAME.N_SSH_HOST]=$N_SSH_HOST; NV[$N_NAME.N_SSH_PORT]=$N_SSH_PORT; NV[$N_NAME.N_SSH_USER]=$N_SSH_USER
+       NV[$N_NAME.N_SSH_HOST]=$N_SSH_HOST; NV[$N_NAME.N_SSH_PORT]=$N_SSH_PORT; NV[$N_NAME.N_SSH_USER]=$N_SSH_USER; NV[$N_NAME.N_SSH_JUMP]=$N_SSH_JUMP
        if ssh_test "$N_NAME"; then ok "SSH 免密连接正常"
        elif yesno "尚未配置 SSH 免密登录，现在配置？（需要输入一次该机器密码）" y; then ssh_setup_key "$N_NAME"
        fi
@@ -2066,6 +2282,11 @@ node_add() {
   N_SSH_PORT=${N_SSH_PORT:-22}
   [ -n "$detected" ] && info "检测到出口 IPv4：$detected（若该机器只能出不能进，请输入 0）"
   ask_pub "$detected"
+  if [ -z "$N_PUB" ]; then
+    local lan_def=""
+    [ "$N_MODE" = ssh ] && [ -n "$N_SSH_HOST" ] && lan_def=$N_SSH_HOST
+    ask_lan "$lan_def"
+  fi
   ask_wg
   ask_exit
   node_save; mark_dirty
@@ -2073,6 +2294,7 @@ node_add() {
   load_all
   ok "已添加节点 ${BLD}$newn${RST}"
   if [ "$mode" = agent ]; then
+    sync_relay_if_needed "$newn"
     agent_publish "$newn"
     show_join "$newn"
     if yesno "现在去 $newn 上执行这条命令，然后在这里等待它接入？" y; then agent_wait "$newn"; fi
@@ -2101,29 +2323,33 @@ node_edit() {
   load_all; title "编辑节点"
   node_pick "选择要编辑的节点" || return
   node_load "$PICKED"
-  echo "   1) SSH 连接信息   2) 公网入站地址   3) WireGuard 开关/端口   4) 落地服务   5) 骨干隧道 MTU（当前 ${N_MTU:-1380}）"
-  local m; ask m "要修改哪一项" 2
+  echo "   1) 管理方式 / 中转接入   2) 公网入站地址   3) 内网/IX 地址（当前 ${N_LAN:-无}）"
+  echo "   4) WireGuard 开关/端口   5) 落地服务       6) 骨干隧道 MTU（当前 ${N_MTU:-1380}）"
+  local m; ask m "要修改哪一项" 1
   case $m in
     1) [ "$N_MODE" = local ] && { warn "本机节点无需切换"; return; }
-       echo "   1) SSH 管理   2) 被控端接入（无需 SSH，推荐）   3) 完全手动粘贴"
+       echo "   1) SSH 管理   2) 被控端接入（无需 SSH，支持经前置机中转，推荐）   3) 完全手动粘贴"
        local mm cur=1; [ "$N_MODE" = agent ] && cur=2; [ "$N_MODE" = manual ] && cur=3
        ask mm "管理方式" "$cur"
        case $mm in
-         2) N_MODE=agent; server_ensure || return; [ -z "$N_AGENT_KEY" ] && N_AGENT_KEY=$(gen_key) ;;
-         3) N_MODE=manual ;;
-         *) N_MODE=ssh; ask_ssh ;;
+         2) N_MODE=agent; server_ensure || return; [ -z "$N_AGENT_KEY" ] && N_AGENT_KEY=$(gen_key); ask_agent_relay ;;
+         3) N_MODE=manual; N_RELAY_VIA=""; N_RELAY_HOST=""; N_RELAY_PORT="" ;;
+         *) N_MODE=ssh; N_RELAY_VIA=""; N_RELAY_HOST=""; N_RELAY_PORT=""; ask_ssh ;;
        esac ;;
-    2) ask_pub "$N_PUB"; [ -z "$N_PUB" ] && [ "$N_WG" != 1 ] && { info "无公网入口的机器需开启 WireGuard"; ask_wg; } ;;
-    3) ask_wg ;;
-    4) ask_exit ;;
-    5) local a; ask a "MTU" "${N_MTU:-1380}"; [[ $a =~ ^[0-9]+$ ]] && [ "$a" -ge 1280 ] && [ "$a" -le 1500 ] && N_MTU=$a ;;
+    2) ask_pub "$N_PUB"; [ -z "$N_PUB" ] && [ -z "$N_LAN" ] && [ "$N_WG" != 1 ] && { info "无公网/内网入口的机器需开启 WireGuard"; ask_wg; } ;;
+    3) ask_lan "$N_LAN" ;;
+    4) ask_wg ;;
+    5) ask_exit ;;
+    6) local a; ask a "MTU" "${N_MTU:-1380}"; [[ $a =~ ^[0-9]+$ ]] && [ "$a" -ge 1280 ] && [ "$a" -le 1500 ] && N_MTU=$a ;;
     *) return ;;
   esac
   node_save; mark_dirty
   local en=$N_NAME em=$N_MODE
   ok "已保存，请到「部署 / 同步」使改动生效"
   report_invalid
-  if [ "$m" = 1 ] && [ "$em" = agent ]; then load_all; agent_publish "$en"; show_join "$en"; fi
+  if [ "$m" = 1 ] && [ "$em" = agent ]; then
+    load_all; sync_relay_if_needed "$en"; agent_publish "$en"; show_join "$en"
+  fi
 }
 
 node_delete() {
@@ -2143,7 +2369,17 @@ node_delete() {
     esac
   fi
   for c in "${used[@]}"; do rm -rf "$CTL/chains/$c.env" "$CTL/clients/$c"; done
-  rm -f "$CTL/nodes/$n.env" "$CTL/state/$n.hash" "$CTL/forwards/$n.list" "$CTL"/links/"$n"__*.psk "$CTL"/links/*__"$n".psk
+  local o
+  for o in "${NODES[@]}"; do
+    [ "$o" = "$n" ] && continue
+    if [ "${NV[$o.N_RELAY_VIA]}" = "$n" ] || [ "${NV[$o.N_SSH_JUMP]}" = "$n" ]; then
+      node_load "$o"
+      [ "$N_RELAY_VIA" = "$n" ] && { N_RELAY_VIA=""; N_RELAY_HOST=""; N_RELAY_PORT=""; warn "节点 $o 原先经 $n 中转接入，已改为直连控制端，请在编辑节点中重新设置"; }
+      [ "$N_SSH_JUMP" = "$n" ] && { N_SSH_JUMP=""; warn "节点 $o 原先以 $n 为 SSH 跳板机，已清除跳板设置"; }
+      node_save
+    fi
+  done
+  rm -f "$CTL/nodes/$n.env" "$CTL/state/$n.hash" "$CTL/state/$n.ips" "$CTL/forwards/$n.list" "$CTL"/links/"$n"__*.psk "$CTL"/links/*__"$n".psk
   mark_dirty; ok "已删除节点 $n。其余节点请执行一次「同步全部」以清理残留规则"
 }
 
@@ -2183,7 +2419,7 @@ menu_nodes() {
     case $m in
       1) node_add; pause ;; 2) node_edit; pause ;; 3) node_delete; pause ;;
       4) node_ssh_menu; pause ;; 5) node_test_all; pause ;;
-      6) node_pick "选择节点" && { if [ "${NV[$PICKED.N_MODE]}" = agent ]; then server_ensure && show_join "$PICKED"; else warn "该节点不是被控端模式，可在「编辑节点 → 管理方式」中切换"; fi; }; pause ;;
+      6) node_pick "选择节点" && { if [ "${NV[$PICKED.N_MODE]}" = agent ]; then server_ensure && { sync_relay_if_needed "$PICKED"; show_join "$PICKED"; }; else warn "该节点不是被控端模式，可在「编辑节点 → 管理方式」中切换"; fi; }; pause ;;
       *) return ;;
     esac
   done
@@ -2218,24 +2454,31 @@ chain_add() {
   elif [ "${NV[$exit.N_EXIT_WG]}" = 1 ]; then svc=wg
   elif [ "${NV[$exit.N_EXIT_SS]}" = 1 ]; then svc=ss
   else err "最后一个节点 $exit 未开启落地服务。请先在「节点管理 → 编辑节点 → 落地服务」开启"; return 1; fi
-  # 每一跳的传输方式
-  local hs=() j a b okw okd m
+  # 每一跳的传输方式（支持 WireGuard / 公网直转 / 内网IX直转）
+  local hs=() j a b opts=() labs=() m
   for ((j = 0; j < k; j++)); do
-    a=${ns[j]}; b=${ns[j+1]}
-    hop_ok "$a" "$b" wg && okw=1 || okw=0
-    hop_ok "$a" "$b" direct && okd=1 || okd=0
-    if [ $okw = 1 ] && [ $okd = 1 ]; then
-      echo "  第 $((j + 1)) 跳 ${BLD}$a → $b${RST}："
-      echo "     1) WireGuard 隧道（加密 + 抗 NAT，推荐跨境/公网段）"
-      echo "     2) iptables 直接转发（无额外开销，适合 IX/专线内网段）"
-      ask m "选择" 1; [ "$m" = 2 ] && hs+=(direct) || hs+=(wg)
-    elif [ $okw = 1 ]; then
-      info "第 $((j + 1)) 跳 $a → $b：$b 无公网入口，自动使用 WireGuard 隧道（由 $b 主动连接 $a）"; hs+=(wg)
-    elif [ $okd = 1 ]; then
-      info "第 $((j + 1)) 跳 $a → $b：未同时启用 WireGuard，自动使用 iptables 直转"; hs+=(direct)
-    else
-      err "第 $((j + 1)) 跳 $a → $b 无法连通：$b 没有公网入口，且两端未同时启用 WireGuard（或两端都没有公网入口）"
+    a=${ns[j]}; b=${ns[j+1]}; opts=(); labs=()
+    if hop_ok "$a" "$b" wg; then
+      opts+=(wg); labs+=("WireGuard 隧道（加密 + 抗 NAT，推荐跨境/公网段）")
+    fi
+    if hop_ok "$a" "$b" direct-lan; then
+      opts+=(direct-lan); labs+=("iptables 内网/IX 直转 → ${NV[$b.N_LAN]}（零额外开销，适合前置机直连 IX 机）")
+    fi
+    if hop_ok "$a" "$b" direct; then
+      opts+=(direct); labs+=("iptables 公网直转 → ${NV[$b.N_PUB]}（零额外开销，适合专线/同机房）")
+    fi
+    if [ ${#opts[@]} -eq 0 ]; then
+      err "第 $((j + 1)) 跳 $a → $b 无法连通：$b 没有可达地址，且两端未同时启用 WireGuard（或两端都没有可达地址）"
       return 1
+    elif [ ${#opts[@]} -eq 1 ]; then
+      info "第 $((j + 1)) 跳 $a → $b：自动使用 $(hop_label "${opts[0]}")"
+      hs+=("${opts[0]}")
+    else
+      echo "  第 $((j + 1)) 跳 ${BLD}$a → $b${RST}："
+      local oi; for ((oi = 0; oi < ${#opts[@]}; oi++)); do echo "     $((oi + 1))) ${labs[oi]}"; done
+      ask m "选择" 1
+      if ! [[ $m =~ ^[0-9]+$ ]] || [ "$m" -lt 1 ] || [ "$m" -gt ${#opts[@]} ]; then m=1; fi
+      hs+=("${opts[$((m - 1))]}")
     fi
   done
   # 名称/端口
@@ -2435,7 +2678,7 @@ menu_deploy() {
       2) node_pick "选择节点" && deploy_node "$PICKED"; write_outputs; pause ;;
       3) node_pick "选择节点" && {
            case ${NV[$PICKED.N_MODE]} in
-             agent) server_ensure && show_join "$PICKED" ;;
+             agent) server_ensure && { sync_relay_if_needed "$PICKED"; show_join "$PICKED"; } ;;
              manual) local tmp; tmp=$(mktemp -d); compile_node "$PICKED" "$tmp/b"; show_manual "$PICKED" "$tmp/b"
                      mkdir -p "$CTL/state"; bundle_hash "$tmp/b" > "$CTL/state/$PICKED.hash"; rm -rf "$tmp" ;;
              *) info "$PICKED 由控制端直接部署，无需命令" ;;
@@ -2514,6 +2757,8 @@ parse_status() {
         STALE)  S[$n.stale]=$a ;;
         NEVER)  S[$n.never]=1 ;;
         BADSIG) S[$n.badsig]=1 ;;
+        IPS)    S[$n.ips]="$a $b $c $e $f $g"; S[$n.ips]=${S[$n.ips]%%+([[:space:]])}
+                mkdir -p "$CTL/state"; echo "${S[$n.ips]}" > "$CTL/state/$n.ips" ;;
         LOG)    S[$n.log]+="$a $b $c $e $f $g"$'\n' ;;
       esac
     done < "$d/$n"
@@ -2634,6 +2879,9 @@ render_dashboard() {
         read -r hsv2 _ <<<"${S[$a.peer.wgr0.${NV[$b.N_WG_PUB]}]:-${S[$b.peer.wgr0.${NV[$a.N_WG_PUB]}]:-0}}"
         if [ "$(hs_state "${hsv2:-0}" "$now")" = dead ]; then seg="${RED}══WG ✗══►${RST}"
         else seg="${GRN}══WG${RST} $(lat_str "${S[$a.ping.$tgt]}") ${GRN}══►${RST}"; fi
+      elif [ "${hs[j]}" = direct-lan ]; then
+        tgt=$(res_cached "${NV[$b.N_LAN]}")
+        seg="${YLW}──IX直转${RST} $(lat_str "${S[$a.ping.$tgt]}") ${YLW}──►${RST}"
       else
         tgt=$(res_cached "${NV[$b.N_PUB]}")
         seg="${CYN}──直转${RST} $(lat_str "${S[$a.ping.$tgt]}") ${CYN}──►${RST}"
@@ -2733,7 +2981,11 @@ menu_tools() {
          done; pause ;;
       2) node_pick "选择节点" && { case ${NV[$PICKED.N_MODE]} in local) check_local; diag_local ;; ssh) node_exec "$PICKED" "$BIN check; $BIN _diag" </dev/null ;; *) info "请在 $PICKED 上执行: wgr check" ;; esac; }; pause ;;
       3) node_pick "选择节点" && yesno "确认卸载 $PICKED 上的 WireGuard/转发/落地服务？" n && {
-           if [ "${NV[$PICKED.N_MODE]}" = local ]; then ( uninstall_local ); else node_exec "$PICKED" "$BIN _uninstall" </dev/null; fi
+           case ${NV[$PICKED.N_MODE]} in
+             local) ( uninstall_local ) ;;
+             agent) agent_publish "$PICKED" uninstall && info "已下发卸载指令，$PICKED 会在 30 秒内自动卸载" ;;
+             *) node_exec "$PICKED" "$BIN _uninstall" </dev/null ;;
+           esac
            rm -f "$CTL/state/$PICKED.hash"; }; pause ;;
       4) local fbk="/root/wgrelay-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
          tar -C "$BASE" -czf "$fbk" ctl && chmod 600 "$fbk" && ok "已备份到 $fbk（含私钥，请妥善保管）"
