@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.0.0"
+VERSION="1.1.0"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/
@@ -20,6 +20,8 @@ BB_NET=10.66.0                        # 机器间 WireGuard 骨干网 10.66.0.0/
 CL_NET=10.77                          # 客户端网段 10.77.<落地ID>.0/24
 SS_FALLBACK_VER=v1.25.0
 MARK="# managed-by: wgrelay"
+AGENT_ENV=$BASE/agent.env             # 被控端（无需 SSH）接入信息
+SRV_PORT_DEFAULT=37820                # 控制端接入服务默认端口（TCP）
 
 if [ -z "${BASH_VERSION:-}" ]; then echo "请使用 bash 运行此脚本"; exit 1; fi
 if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
@@ -112,6 +114,37 @@ fmt_uptime() {
 need_root() { [ "$(id -u)" = 0 ] || die "请使用 root 用户运行（可先执行 sudo -i）"; }
 
 # ============================================================
+#  下载：GitHub 无法访问时自动切换 控制端 / CDN / 镜像
+# ============================================================
+script_urls() {
+  local p="$REPO/main/wgr.sh"
+  if [ -f "$AGENT_ENV" ]; then ( . "$AGENT_ENV"; [ -n "${AG_URL:-}" ] && echo "$AG_URL/w" ); fi
+  [ -n "$GH_PROXY" ] && echo "${GH_PROXY}https://raw.githubusercontent.com/$p"
+  echo "$RAW_URL"
+  echo "https://fastly.jsdelivr.net/gh/$REPO@main/wgr.sh"
+  echo "https://gcore.jsdelivr.net/gh/$REPO@main/wgr.sh"
+  echo "https://cdn.jsdelivr.net/gh/$REPO@main/wgr.sh"
+  echo "https://ghfast.top/https://raw.githubusercontent.com/$p"
+  echo "https://gh-proxy.com/https://raw.githubusercontent.com/$p"
+}
+fetch_script() { # fetch_script 输出文件 —— 依次尝试所有来源
+  local out=$1 u
+  for u in $(script_urls | awk '!x[$0]++'); do
+    if curl -fsSL --connect-timeout 8 --max-time 120 "$u" -o "$out.dl" 2>/dev/null \
+       && grep -q "WireGuard-Relay" "$out.dl" && bash -n "$out.dl" 2>/dev/null; then
+      mv -f "$out.dl" "$out"; FETCHED_FROM=$u; return 0
+    fi
+  done
+  rm -f "$out.dl"; return 1
+}
+release_urls() { # GitHub Release 下载地址（含镜像）
+  [ -n "$GH_PROXY" ] && echo "${GH_PROXY}https://github.com/$1"
+  echo "https://github.com/$1"
+  echo "https://ghfast.top/https://github.com/$1"
+  echo "https://gh-proxy.com/https://github.com/$1"
+}
+
+# ============================================================
 #  依赖安装
 # ============================================================
 PM=""
@@ -185,13 +218,20 @@ ensure_wg() {
 }
 
 sysctl_setup() {
-  cat > /etc/sysctl.d/98-wgrelay.conf <<'EOF'
+  rm -f /etc/sysctl.d/98-wgrelay.conf
+  # 用 zz 前缀保证排在最后加载，避免被云厂商镜像自带的 ip_forward=0 覆盖
+  cat > /etc/sysctl.d/99-zz-wgrelay.conf <<'EOF'
 # managed-by: wgrelay
 net.ipv4.ip_forward = 1
 net.ipv4.conf.all.rp_filter = 2
 net.ipv4.conf.default.rp_filter = 2
 EOF
-  sysctl -q -p /etc/sysctl.d/98-wgrelay.conf >/dev/null 2>&1 || sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
+  sysctl -q -p /etc/sysctl.d/99-zz-wgrelay.conf >/dev/null 2>&1
+  force_forwarding
+}
+force_forwarding() {
+  [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = 1 ] && return 0
+  sysctl -qw net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
 }
 
 iface_section() { awk '/^\[Peer\]/{exit} {print}' "$1" 2>/dev/null; }
@@ -223,31 +263,48 @@ wg_sync_iface() {
   return 0
 }
 
+ss_target() {
+  case $(uname -m) in
+    x86_64|amd64) echo x86_64-unknown-linux-musl ;;
+    aarch64|arm64) echo aarch64-unknown-linux-musl ;;
+    armv7l|armv7) echo armv7-unknown-linux-musleabihf ;;
+    i?86) echo i686-unknown-linux-musl ;;
+    *) return 1 ;;
+  esac
+}
 ss_install_bin() {
   [ -x /usr/local/bin/ssserver ] && return 0
   need_cmds xz:xz tar:tar curl:curl || return 1
-  local arch target ver tmp
-  arch=$(uname -m)
-  case $arch in
-    x86_64|amd64) target=x86_64-unknown-linux-musl ;;
-    aarch64|arm64) target=aarch64-unknown-linux-musl ;;
-    armv7l|armv7) target=armv7-unknown-linux-musleabihf ;;
-    i?86) target=i686-unknown-linux-musl ;;
-    *) err "不支持的架构: $arch"; return 1 ;;
-  esac
-  ver=$(curl -fsSL --max-time 10 https://api.github.com/repos/shadowsocks/shadowsocks-rust/releases/latest 2>/dev/null \
-        | grep -m1 '"tag_name"' | cut -d'"' -f4)
-  [ -z "$ver" ] && ver=$SS_FALLBACK_VER
-  info "下载 shadowsocks-rust $ver ($target)"
+  local target ver tmp u got=0
+  target=$(ss_target) || { err "不支持的架构: $(uname -m)"; return 1; }
   tmp=$(mktemp -d)
-  if curl -fsSL --retry 2 --connect-timeout 15 -o "$tmp/ss.tar.xz" \
-      "${GH_PROXY}https://github.com/shadowsocks/shadowsocks-rust/releases/download/${ver}/shadowsocks-${ver}.${target}.tar.xz" \
-     && tar -xJf "$tmp/ss.tar.xz" -C "$tmp" && [ -f "$tmp/ssserver" ]; then
+  # 1) 优先从控制端缓存下载（被控端模式，无需访问 GitHub）
+  if [ -f "$AGENT_ENV" ]; then
+    u=$( . "$AGENT_ENV"; echo "${AG_URL:-}" )
+    if [ -n "$u" ] && curl -fsS --connect-timeout 8 --max-time 300 "$u/f/ss-$target.tar.xz" -o "$tmp/ss.tar.xz" 2>/dev/null \
+       && xz -t "$tmp/ss.tar.xz" 2>/dev/null; then got=1; info "已从控制端获取 shadowsocks-rust"; fi
+  fi
+  # 2) GitHub 及镜像
+  if [ $got = 0 ]; then
+    ver=$(curl -fsSL --max-time 8 https://api.github.com/repos/shadowsocks/shadowsocks-rust/releases/latest 2>/dev/null \
+          | grep -m1 '"tag_name"' | cut -d'"' -f4)
+    [ -z "$ver" ] && ver=$SS_FALLBACK_VER
+    info "下载 shadowsocks-rust $ver ($target)"
+    for u in $(release_urls "shadowsocks/shadowsocks-rust/releases/download/${ver}/shadowsocks-${ver}.${target}.tar.xz"); do
+      if curl -fsSL --connect-timeout 10 --max-time 300 -o "$tmp/ss.tar.xz" "$u" 2>/dev/null && xz -t "$tmp/ss.tar.xz" 2>/dev/null; then
+        got=1; break
+      fi
+    done
+  fi
+  if [ $got = 1 ] && tar -xJf "$tmp/ss.tar.xz" -C "$tmp" 2>/dev/null && [ -f "$tmp/ssserver" ]; then
     install -m 755 "$tmp/ssserver" /usr/local/bin/ssserver; rm -rf "$tmp"
     ok "ssserver 安装完成"
   else
     rm -rf "$tmp"
-    err "shadowsocks-rust 下载失败。国内机器可设置加速前缀后重试: export WGR_GH_PROXY=https://ghfast.top/"
+    err "shadowsocks-rust 下载失败（GitHub 及镜像均不可达）。解决办法任选其一："
+    err "  ① 把该节点改为「被控端接入」模式，自动从控制端获取；"
+    err "  ② 手动上传 ssserver 到 /usr/local/bin/ssserver 后重新执行；"
+    err "  ③ export WGR_GH_PROXY=<可用的 GitHub 加速前缀> 后重试。"
     return 1
   fi
 }
@@ -404,11 +461,17 @@ rules_apply() {
   done < "$NODE_DIR/forwards"
 
   if [ "$mode" = --check ]; then
+    local ifc
+    for ifc in wgr0 wgc0; do
+      [ -f "/etc/wireguard/$ifc.conf" ] && ! ip link show "$ifc" >/dev/null 2>&1 && systemctl restart "wg-quick@$ifc" >/dev/null 2>&1
+    done
     wg_endpoint_refresh
+    force_forwarding
     if cmp -s "$tmp" "$BASE/run/resolved" && hooks_ok; then rm -f "$tmp"; return 0; fi
     echo "wgrelay: 检测到解析变化或规则丢失，重新应用"
   fi
   mv -f "$tmp" "$BASE/run/resolved"
+  force_forwarding
   # 重建规则前保存流量计数，保证“累计流量”不因重新部署而清零
   if ipt -n -L WGR_FWD >/dev/null 2>&1; then
     { [ -f "$BASE/run/acc" ] && cat "$BASE/run/acc"; fwd_counters; } | sum_counters > "$BASE/run/acc.tmp" \
@@ -438,6 +501,7 @@ rules_apply() {
   # 落地: WireGuard 客户端出网 NAT
   if [ -n "$CL_SUBNET" ]; then
     ipt -t nat -A WGR_POST -s "$CL_SUBNET" ! -o wgc0 -m comment --comment "wgr-exit:nat" -j MASQUERADE
+    ipt -A WGR_IN -i wgc0 -p icmp -m comment --comment "wgr-exit:probe" -j ACCEPT
     ipt -A WGR_FWD -i wgc0 -m comment --comment "wgr-exit:out" -j ACCEPT
     ipt -A WGR_FWD -o wgc0 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment "wgr-exit:in" -j ACCEPT
   fi
@@ -462,19 +526,50 @@ rules_apply() {
 
 firewall_hint() {
   load_node_env
-  if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
-    warn "检测到 firewalld 正在运行，可能拦截转发流量；如遇不通可执行: systemctl disable --now firewalld"
+  if [ -s "$NODE_DIR/ports" ]; then
+    echo "${BLD}${YLW}▌本机需在云厂商防火墙/安全组放行的入站端口（请逐个核对端口号与协议）：${RST}"
+    local proto port desc
+    while read -r proto port desc; do printf '   %s %-6s %s\n' "$(pad "$proto" 8)" "$port" "${DIM}$desc${RST}"; done < "$NODE_DIR/ports"
+  else
+    info "本机无需放行任何入站端口（仅主动连出）"
   fi
-  local ports=()
-  [ -n "$WG_PORT" ] && ports+=("UDP $WG_PORT(WG骨干)")
-  [ -n "$EXIT_WG_PORT" ] && ports+=("UDP $EXIT_WG_PORT(WG落地)")
-  [ -n "$SS_PORT" ] && ports+=("TCP+UDP $SS_PORT(SS落地)")
-  local proto lp th tp tag
-  while read -r proto lp th tp tag; do
-    [ -z "$proto" ] && continue
-    case $proto in both) ports+=("TCP+UDP $lp") ;; *) ports+=("${proto^^} $lp") ;; esac
-  done < "$NODE_DIR/forwards"
-  [ ${#ports[@]} -gt 0 ] && info "若云厂商有安全组/防火墙，请放行入站: ${ports[*]}"
+}
+
+firewall_open() { # 自动放行系统防火墙（firewalld 使用独立的 nftables 表，必须单独放行）
+  if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
+    local z proto port desc p i
+    z=$(firewall-cmd --get-default-zone 2>/dev/null)
+    if [ -s "$NODE_DIR/ports" ]; then
+      while read -r proto port desc; do
+        for p in $(echo "$proto" | tr 'A-Z+' 'a-z '); do
+          firewall-cmd -q --zone="$z" --add-port="$port/$p" 2>/dev/null
+          firewall-cmd -q --permanent --zone="$z" --add-port="$port/$p" 2>/dev/null
+        done
+      done < "$NODE_DIR/ports"
+    fi
+    for i in wgr0 wgc0; do
+      [ -f "$NODE_DIR/$i.conf" ] || continue
+      firewall-cmd -q --zone=trusted --add-interface="$i" 2>/dev/null
+      firewall-cmd -q --permanent --zone=trusted --add-interface="$i" 2>/dev/null
+    done
+    firewall-cmd -q --zone="$z" --add-masquerade 2>/dev/null
+    firewall-cmd -q --permanent --zone="$z" --add-masquerade 2>/dev/null
+    firewall-cmd -q --zone="$z" --add-forward 2>/dev/null
+    firewall-cmd -q --permanent --zone="$z" --add-forward 2>/dev/null
+    if ! firewall-cmd --permanent --get-policies 2>/dev/null | grep -qw wgr-fwd; then
+      firewall-cmd -q --permanent --new-policy=wgr-fwd 2>/dev/null
+    fi
+    if firewall-cmd --permanent --get-policies 2>/dev/null | grep -qw wgr-fwd; then
+      firewall-cmd -q --permanent --policy=wgr-fwd --set-target=ACCEPT 2>/dev/null
+      firewall-cmd -q --permanent --policy=wgr-fwd --add-ingress-zone=ANY 2>/dev/null
+      firewall-cmd -q --permanent --policy=wgr-fwd --add-egress-zone=ANY 2>/dev/null
+      firewall-cmd -q --reload 2>/dev/null
+    fi
+    ok "已在 firewalld 中放行所需端口并允许转发"
+  fi
+  if has ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
+    info "检测到 ufw：WireGuard-Relay 规则插在 ufw 之前，已自动放行"
+  fi
 }
 
 apply_local() {
@@ -491,6 +586,7 @@ apply_local() {
   wg_sync_iface wgc0 || rc=1
   ss_sync || rc=1
   units_install
+  firewall_open
   rules_apply || rc=1
   systemctl is-active -q wgrelay.service || systemctl start wgrelay.service >/dev/null 2>&1
   firewall_hint
@@ -501,7 +597,10 @@ apply_local() {
 uninstall_local() { # uninstall_local [all]
   need_root
   rules_flush
-  systemctl disable --now wgrelay.service wgrelay-check.timer wgr-ss.service >/dev/null 2>&1
+  if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
+    firewall-cmd -q --permanent --delete-policy=wgr-fwd 2>/dev/null && firewall-cmd -q --reload 2>/dev/null
+  fi
+  systemctl disable --now wgrelay.service wgrelay-check.timer wgr-ss.service wgrelay-agent.timer >/dev/null 2>&1
   local ifc
   for ifc in wgr0 wgc0; do
     if [ -f "/etc/wireguard/$ifc.conf" ] && grep -q "$MARK" "/etc/wireguard/$ifc.conf"; then
@@ -510,10 +609,13 @@ uninstall_local() { # uninstall_local [all]
     fi
   done
   rm -f /etc/systemd/system/wgrelay.service /etc/systemd/system/wgrelay-check.service \
-        /etc/systemd/system/wgrelay-check.timer /etc/systemd/system/wgr-ss.service /etc/sysctl.d/98-wgrelay.conf
+        /etc/systemd/system/wgrelay-check.timer /etc/systemd/system/wgr-ss.service /etc/sysctl.d/98-wgrelay.conf \
+        /etc/sysctl.d/99-zz-wgrelay.conf /etc/systemd/system/wgrelay-agent.service /etc/systemd/system/wgrelay-agent.timer
   systemctl daemon-reload 2>/dev/null
-  rm -rf "$NODE_DIR" "$BASE/run" "$BASE/ss.json"
+  rm -rf "$NODE_DIR" "$BASE/run" "$BASE/ss.json" "$AGENT_ENV"
   if [ "${1:-}" = all ]; then
+    systemctl disable --now wgrelay-server.service >/dev/null 2>&1
+    rm -f /etc/systemd/system/wgrelay-server.service; systemctl daemon-reload 2>/dev/null
     rm -rf "$BASE" /usr/local/bin/ssserver "$BIN"
     ok "已彻底卸载 WireGuard-Relay（含控制端数据与脚本）"
   else
@@ -534,6 +636,196 @@ import_bundle() { # import_bundle <base64>
   apply_local
 }
 
+# ---------- 加密封装（控制端 <-> 被控端，HTTP 明文传输也不泄露私钥） ----------
+agent_id() { printf 'wgr-id:%s' "$1" | sha256sum | cut -c1-32; }
+seal() { # seal 密钥 < 明文 > 密文(文本)
+  local k=$1 enc mac
+  enc=$(WGR_K="$k" openssl enc -aes-256-cbc -pbkdf2 -iter 20000 -salt -pass env:WGR_K 2>/dev/null | base64 | tr -d '\n')
+  [ -n "$enc" ] || return 1
+  mac=$(printf '%s|%s|%s' "$k" "$enc" "$k" | sha256sum | cut -c1-64)
+  printf 'WGR1 %s\n%s\n' "$mac" "$enc"
+}
+unseal() { # unseal 密钥 < 密文 > 明文
+  local k=$1 h mac enc
+  read -r h mac || return 1; read -r enc || return 1
+  [ "$h" = WGR1 ] || return 1
+  [ "$(printf '%s|%s|%s' "$k" "$enc" "$k" | sha256sum | cut -c1-64)" = "$mac" ] || return 1
+  printf '%s' "$enc" | base64 -d 2>/dev/null | WGR_K="$k" openssl enc -d -aes-256-cbc -pbkdf2 -iter 20000 -pass env:WGR_K 2>/dev/null
+}
+
+# ---------- 被控端：无需 SSH，定时从控制端拉取配置并上报状态 ----------
+agent_units() {
+  local d=/etc/systemd/system f changed=0
+  f=$(mktemp)
+  cat > "$f" <<EOF
+$MARK
+[Unit]
+Description=WireGuard-Relay agent (pull config from controller, report status)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$BIN _agent
+TimeoutStartSec=900
+EOF
+  cmp -s "$f" "$d/wgrelay-agent.service" || { install -m 644 "$f" "$d/wgrelay-agent.service"; changed=1; }
+  cat > "$f" <<EOF
+$MARK
+[Unit]
+Description=WireGuard-Relay agent timer
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target
+EOF
+  cmp -s "$f" "$d/wgrelay-agent.timer" || { install -m 644 "$f" "$d/wgrelay-agent.timer"; changed=1; }
+  rm -f "$f"
+  [ $changed = 1 ] && systemctl daemon-reload
+  systemctl enable --now wgrelay-agent.timer >/dev/null 2>&1
+}
+
+agent_join() { # agent_join 控制端地址 密钥
+  need_root
+  has systemctl || die "需要使用 systemd 的 Linux 发行版"
+  local url=${1%/} key=${2:-}
+  [ -n "$url" ] && [ -n "$key" ] || die "用法: wgr join <控制端地址> <接入密钥>"
+  need_cmds curl:curl openssl:openssl tar:tar sha256sum:coreutils base64:coreutils || die "依赖安装失败"
+  self_install >/dev/null 2>&1
+  if ! curl -fsS --connect-timeout 8 --max-time 10 "$url/ping" >/dev/null 2>&1; then
+    die "无法访问控制端 $url —— 请确认控制端云防火墙已放行该 TCP 端口，且本机能访问控制端公网地址"
+  fi
+  mkdir -p "$BASE/run"
+  ( umask 077; printf "AG_URL='%s'\nAG_KEY='%s'\nAG_ID='%s'\n" "$url" "$key" "$(agent_id "$key")" > "$AGENT_ENV" )
+  rm -f "$BASE/run/agent.applied" "$BASE/run/agent.fail"
+  agent_units
+  ok "已接入控制端 $url，正在拉取本机配置..."
+  if AGENT_VERBOSE=1 agent_run; then
+    [ "$(cat "$BASE/run/agent.rc" 2>/dev/null)" = 0 ] && ok "接入完成！以后控制端的修改会在 30 秒内自动同步到本机，无需 SSH。"
+  else
+    warn "暂未拉取到配置（控制端可能尚未发布本节点），本机会每 30 秒自动重试。"
+  fi
+}
+
+agent_run() {
+  [ -f "$AGENT_ENV" ] || return 0
+  local AG_URL="" AG_KEY="" AG_ID=""; . "$AGENT_ENV"
+  mkdir -p "$BASE/run"
+  if has flock; then exec 9>"$BASE/run/agent.lock"; flock -n 9 || return 0; fi
+  local tmp msg=fetch rc
+  tmp=$(mktemp -d)
+  if curl -fsS --connect-timeout 8 --max-time 30 "$AG_URL/b/$AG_ID" -o "$tmp/b.sealed" 2>/dev/null; then
+    msg=decrypt
+    if unseal "$AG_KEY" < "$tmp/b.sealed" > "$tmp/b.tgz" && mkdir "$tmp/b" && tar -xzf "$tmp/b.tgz" -C "$tmp/b" 2>/dev/null \
+       && [ -f "$tmp/b/meta" ] && [ -f "$tmp/b/node.env" ]; then
+      msg=ok
+      local HASH="" SCRIPT_SHA="" UNINSTALL=""; . "$tmp/b/meta"
+      if [ "$UNINSTALL" = 1 ]; then rm -rf "$tmp"; ( uninstall_local ) >/dev/null 2>&1; return 0; fi
+      # 控制端脚本更新后，自动从控制端更新本机脚本（不访问 GitHub）
+      if [ -n "$SCRIPT_SHA" ] && [ -z "${AGENT_UPDATED:-}" ] && [ "$(sha256sum "$BIN" 2>/dev/null | cut -c1-64)" != "$SCRIPT_SHA" ]; then
+        if curl -fsS --max-time 120 "$AG_URL/w" -o "$tmp/w" 2>/dev/null && [ "$(sha256sum "$tmp/w" | cut -c1-64)" = "$SCRIPT_SHA" ]; then
+          install -m 755 "$tmp/w" "$BIN.new" && mv -f "$BIN.new" "$BIN"
+          rm -rf "$tmp"; exec 9>&-
+          AGENT_UPDATED=1 exec "$BIN" _agent
+        fi
+      fi
+      local fh="" ft=0 skip_fail=0
+      if [ -f "$BASE/run/agent.fail" ]; then
+        read -r fh ft < "$BASE/run/agent.fail"
+        [ "$fh" = "$HASH" ] && [ $(( $(date +%s) - ${ft:-0} )) -lt 120 ] && skip_fail=1
+      fi
+      if [ "$HASH" != "$(cat "$BASE/run/agent.applied" 2>/dev/null)" ] && [ "$skip_fail" = 0 ]; then
+        rm -f "$tmp/b/meta"
+        rm -rf "$NODE_DIR.new"; cp -a "$tmp/b" "$NODE_DIR.new"; rm -rf "$NODE_DIR"; mv "$NODE_DIR.new" "$NODE_DIR"; chmod 700 "$NODE_DIR"
+        if [ -n "${AGENT_VERBOSE:-}" ]; then
+          ( apply_local ) 2>&1 | tee "$BASE/run/agent.log"; rc=${PIPESTATUS[0]}
+        else
+          ( apply_local ) > "$BASE/run/agent.log" 2>&1; rc=$?
+        fi
+        echo "$rc" > "$BASE/run/agent.rc"; echo "$HASH" > "$BASE/run/agent.last"; date +%s > "$BASE/run/agent.time"
+        if [ "$rc" = 0 ]; then echo "$HASH" > "$BASE/run/agent.applied"; rm -f "$BASE/run/agent.fail"
+        else echo "$HASH $(date +%s)" > "$BASE/run/agent.fail"; fi
+      fi
+    fi
+  fi
+  echo "$msg $(date +%s)" > "$BASE/run/agent.pull"
+  {
+    status_local
+    echo "AGENT $(cat "$BASE/run/agent.time" 2>/dev/null || echo 0) $(cat "$BASE/run/agent.rc" 2>/dev/null || echo -) $(cat "$BASE/run/agent.last" 2>/dev/null || cat "$BASE/run/agent.applied" 2>/dev/null || echo -)"
+    if [ "$(cat "$BASE/run/agent.rc" 2>/dev/null)" != 0 ] && [ -f "$BASE/run/agent.log" ]; then
+      sed 's/\x1b\[[0-9;]*m//g' "$BASE/run/agent.log" | grep -v '^\s*$' | tail -n 12 | sed 's/^/LOG /'
+    fi
+  } | seal "$AG_KEY" | curl -fsS --connect-timeout 8 --max-time 20 -X POST --data-binary @- "$AG_URL/s/$AG_ID" >/dev/null 2>&1
+  rm -rf "$tmp"
+  [ -n "${AGENT_VERBOSE:-}" ] && case $msg in
+    fetch) err "无法从控制端下载配置（$AG_URL）" ;;
+    decrypt) err "配置解密失败：接入密钥不匹配，请在控制端重新生成接入命令" ;;
+  esac
+  [ "$msg" = ok ]
+}
+
+# ---------- 本机自检（被控端/手动节点在本机运行 wgr check） ----------
+check_local() {
+  load_node_env
+  title "本机自检：${NODE_NAME:-未部署} ($(hostname))"
+  [ -f "$NODE_DIR/node.env" ] || { err "本机还没有部署任何配置"; return 1; }
+  local bad=0 now; now=$(date +%s)
+  _ck() { if [ "$1" = 0 ]; then ok "$2"; else err "$2"; [ -n "${3:-}" ] && printf '      %s\n' "${YLW}→ $3${RST}"; bad=$((bad + 1)); fi; }
+  [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ]; _ck $? "内核 IP 转发已开启" "执行 sysctl -w net.ipv4.ip_forward=1，或 wgr sync / 重新应用配置"
+  hooks_ok; _ck $? "iptables 转发规则已加载" "执行: wgr _rules"
+  local ifc port
+  for ifc in wgr0 wgc0; do
+    [ -f "$NODE_DIR/$ifc.conf" ] || continue
+    ip link show "$ifc" >/dev/null 2>&1; _ck $? "WireGuard 接口 $ifc 已启动" "执行: systemctl restart wg-quick@$ifc; journalctl -u wg-quick@$ifc -n 20"
+    port=$(awk '/^ListenPort/{print $3}' "$NODE_DIR/$ifc.conf")
+    ss -lun 2>/dev/null | grep -q ":$port\b"; _ck $? "$ifc 正在监听 UDP $port" "端口可能被其他程序占用：ss -lunp | grep $port"
+  done
+  # 骨干隧道握手
+  if [ -f "$NODE_DIR/wgr0.conf" ]; then
+    local name pub ep hs
+    while read -r name pub ep; do
+      hs=$(wg show wgr0 latest-handshakes 2>/dev/null | awk -v k="$pub" '$1==k{print $2}')
+      if [ "${hs:-0}" -gt 0 ] && [ $((now - hs)) -lt 180 ]; then
+        ok "与 $name 的 WireGuard 隧道已握手（$(fmt_ago "$hs" "$now")）"
+      elif [ "$ep" != "-" ]; then
+        _ck 1 "与 $name 的 WireGuard 隧道未握手（本机主动连接 $ep）" "请确认 $name 的云防火墙放行 UDP ${ep##*:}（逐位核对端口号）；且 $name 已部署并启动 wgr0"
+      else
+        _ck 1 "与 $name 的 WireGuard 隧道未握手（等待 $name 主动连入本机）" "请确认本机云防火墙放行 UDP $WG_PORT，且 $name 已部署"
+      fi
+    done < <(awk 'function out(){ if (p != "") print n, p, e } /^\[Peer\]/{out(); n=""; p=""; e="-"} /^# node:/{n=$3} /^PublicKey/{p=$3} /^Endpoint/{e=$3} END{out()}' "$NODE_DIR/wgr0.conf")
+  fi
+  # 下一跳连通性
+  if [ -s "$BASE/run/resolved" ]; then
+    local proto lp tip tp tag r
+    while read -r proto lp tip tp tag; do
+      [ "$tip" = UNRESOLVED ] && { _ck 1 "转发 $tag 目标无法解析" "检查域名解析"; continue; }
+      if [ "$proto" != udp ]; then
+        timeout 4 bash -c "exec 3<>/dev/tcp/$tip/$tp" 2>/dev/null; _ck $? "转发 ${tag#chain:} → $tip:$tp TCP 可达" "目标端口不通：检查下一跳是否已部署、其防火墙是否放行 TCP $tp"
+      else
+        r=$(ping -c 2 -W 2 -q "$tip" 2>/dev/null | awk -F/ '/^rtt|^round/{printf "%.0f",$5}')
+        if [ -n "$r" ]; then ok "转发 ${tag#chain:} → $tip:$tp（UDP）下一跳在线，延迟 ${r}ms"
+        else warn "转发 ${tag#chain:} → $tip:$tp（UDP）下一跳不响应 ping（若是公网 IP 可能只是禁 ping）"; fi
+      fi
+    done < "$BASE/run/resolved"
+  fi
+  if [ -f "$NODE_DIR/ss.json" ]; then
+    systemctl is-active -q wgr-ss; _ck $? "Shadowsocks 2022 服务运行中" "journalctl -u wgr-ss -n 20"
+  fi
+  if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then warn "firewalld 运行中（已自动放行端口；若仍不通可尝试 systemctl disable --now firewalld）"; fi
+  if [ -f "$AGENT_ENV" ]; then
+    local AG_URL=; . "$AGENT_ENV"
+    curl -fsS --connect-timeout 5 --max-time 8 "$AG_URL/ping" >/dev/null 2>&1; _ck $? "可以访问控制端 $AG_URL" "检查控制端云防火墙是否放行该 TCP 端口"
+    local pull; pull=$(cat "$BASE/run/agent.pull" 2>/dev/null)
+    [ -n "$pull" ] && info "最近一次拉取：${pull%% *}（$(fmt_ago "${pull##* }" "$now")）"
+  fi
+  echo; firewall_hint
+  echo; [ $bad = 0 ] && ok "${BLD}自检通过${RST}" || warn "发现 $bad 个问题，请按上面的 → 提示处理"
+}
+
 # ---------- 状态采集（机器可读，供控制端解析） ----------
 status_local() {
   load_node_env
@@ -542,6 +834,7 @@ status_local() {
   mem=$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{if(t>0)printf "%d",(t-a)*100/t; else print 0}' /proc/meminfo 2>/dev/null)
   echo "SYS $(cut -d. -f1 /proc/uptime) $(cut -d' ' -f1 /proc/loadavg) ${mem:-0}"
   echo "NOW $(date +%s)"
+  echo "FWDON $(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)"
   local ifc
   for ifc in wgr0 wgc0; do
     if ip link show "$ifc" >/dev/null 2>&1; then
@@ -592,8 +885,8 @@ self_install() {
   mkdir -p "$(dirname "$BIN")"
   if [ -f "$0" ] && grep -q "WireGuard-Relay" "$0" 2>/dev/null; then
     cp -f "$0" "$BIN.new"
-  elif ! curl -fsSL --connect-timeout 15 "${GH_PROXY}${RAW_URL}" -o "$BIN.new"; then
-    rm -f "$BIN.new"; warn "无法安装脚本到 $BIN（下载失败）"; return 1
+  elif ! fetch_script "$BIN.new"; then
+    warn "无法安装脚本到 $BIN（GitHub/镜像均下载失败）"; return 1
   fi
   chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN"
 }
@@ -601,7 +894,7 @@ self_install() {
 # ============================================================
 #  控制端：拓扑数据模型
 # ============================================================
-NODE_KEYS="N_NAME N_ID N_MODE N_SSH_HOST N_SSH_PORT N_SSH_USER N_PUB N_WG N_WG_PORT N_WG_PRIV N_WG_PUB N_MTU N_EXIT_WG N_EXIT_WG_PORT N_EXIT_WG_PRIV N_EXIT_WG_PUB N_EXIT_SS N_SS_PORT N_SS_METHOD N_SS_KEY"
+NODE_KEYS="N_NAME N_ID N_MODE N_SSH_HOST N_SSH_PORT N_SSH_USER N_PUB N_WG N_WG_PORT N_WG_PRIV N_WG_PUB N_MTU N_EXIT_WG N_EXIT_WG_PORT N_EXIT_WG_PRIV N_EXIT_WG_PUB N_EXIT_SS N_SS_PORT N_SS_METHOD N_SS_KEY N_PROBE_PRIV N_PROBE_PUB N_AGENT_KEY"
 CHAIN_KEYS="C_NAME C_LABEL C_NODES C_HOPS C_PORT C_SVC C_ENTRY_ADDR C_MTU C_DNS"
 CLIENT_KEYS="K_NAME K_IP K_PRIV K_PUB K_PSK"
 
@@ -653,6 +946,17 @@ load_all() {
   for c in "${CHAINS[@]}"; do CHAIN_ERR[$c]=$(chain_check "$c"); done
 }
 
+ctl_migrate() { # 为旧版本数据补充新字段
+  local n changed=0
+  for n in $(node_list); do
+    node_load "$n"
+    if [ "$N_EXIT_WG" = 1 ] && [ -z "$N_PROBE_PRIV" ]; then
+      N_PROBE_PRIV=$(wg genkey); N_PROBE_PUB=$(printf '%s' "$N_PROBE_PRIV" | wg pubkey); node_save; changed=1
+    fi
+  done
+  [ $changed = 1 ] && mark_dirty
+  return 0
+}
 node_exists()  { [ -f "$CTL/nodes/$1.env" ]; }
 chain_exists() { [ -f "$CTL/chains/$1.env" ]; }
 node_by_id()   { local n; for n in "${NODES[@]}"; do [ "${NV[$n.N_ID]}" = "$1" ] && { echo "$n"; return 0; }; done; return 1; }
@@ -712,6 +1016,7 @@ used_ports() { # 所有已占用端口（全局）
   done
   for c in "${CHAINS[@]}"; do echo "${CV[$c.C_PORT]}"; done
   for f in "$CTL"/forwards/*.list; do [ -e "$f" ] && awk '{print $2}' "$f"; done
+  srv_enabled && echo "$SRV_PORT"
   echo 22
 }
 port_used() { used_ports | grep -qx "$1"; }
@@ -724,7 +1029,7 @@ next_client_ip() { # next_client_ip 落地节点
     [ "${ns[${#ns[@]}-1]}" = "$exit" ] || continue
     for k in $(client_list "$c"); do client_load "$c" "$k"; used+="${K_IP##*.} "; done
   done
-  for ((i = 2; i <= 254; i++)); do [[ $used == *" $i "* ]] || { echo "$CL_NET.${NV[$exit.N_ID]}.$i"; return; }; done
+  for ((i = 2; i <= 250; i++)); do [[ $used == *" $i "* ]] || { echo "$CL_NET.${NV[$exit.N_ID]}.$i"; return; }; done
 }
 
 client_create() { # client_create 链路 名称
@@ -769,7 +1074,7 @@ compile_node() { # compile_node 节点 输出目录
       echo "Address = $BB_NET.$id/24"
       echo "ListenPort = ${NV[$X.N_WG_PORT]}"
       echo "PrivateKey = ${NV[$X.N_WG_PRIV]}"
-      echo "MTU = ${NV[$X.N_MTU]:-1420}"
+      echo "MTU = ${NV[$X.N_MTU]:-1380}"
       for p in $(printf '%s\n' "${!peers[@]}" | sort); do
         echo
         echo "[Peer]"
@@ -825,6 +1130,10 @@ compile_node() { # compile_node 节点 输出目录
           echo "PublicKey = $K_PUB"; echo "PresharedKey = $K_PSK"; echo "AllowedIPs = $K_IP/32"
         done
       done
+      if [ -n "${NV[$X.N_PROBE_PUB]}" ]; then
+        echo; echo "[Peer]"; echo "# probe (链路实测专用)"
+        echo "PublicKey = ${NV[$X.N_PROBE_PUB]}"; echo "AllowedIPs = $CL_NET.$id.254/32"
+      fi
     } > "$out/wgc0.conf"
   fi
 
@@ -841,6 +1150,8 @@ compile_node() { # compile_node 节点 输出目录
 }
 EOF
   fi
+  fw_ports "$X" > "$out/ports"
+  [ -s "$out/ports" ] || rm -f "$out/ports"
   chmod 600 "$out"/*
 }
 
@@ -898,9 +1209,23 @@ node_exec() { # node_exec 节点 命令 —— 在本机/远程执行
 # ============================================================
 #  控制端：部署
 # ============================================================
-manual_command() { # manual_command 配置包目录
-  local b64; b64=$(tar -C "$1" -czf - . | base64 | tr -d '\n')
-  printf 'curl -fsSL %s -o %s && chmod +x %s && %s _import %s\n' "${GH_PROXY}${RAW_URL}" "$BIN" "$BIN" "$BIN" "$b64"
+manual_command() { # manual_command 配置包目录 —— 一行命令：自动多来源下载脚本（含控制端/CDN/镜像）后导入
+  local b64 urls="" u
+  b64=$(tar -C "$1" -czf - . | base64 | tr -d '\n')
+  srv_enabled && urls="'$(srv_url)/w'"
+  for u in $(script_urls | grep -v '/w$' | awk '!x[$0]++'); do urls+=" '$u'"; done
+  printf 'if [ "$(%s version 2>/dev/null)" != "WireGuard-Relay v%s" ]; then for u in %s; do curl -fsSL --connect-timeout 8 -m 120 "$u" -o /tmp/wgr.sh && grep -q WireGuard-Relay /tmp/wgr.sh && break; rm -f /tmp/wgr.sh; done; install -m 755 /tmp/wgr.sh %s && rm -f /tmp/wgr.sh; fi && %s _import %s\n' \
+    "$BIN" "$VERSION" "$urls" "$BIN" "$BIN" "$b64"
+}
+manual_short() { # 已手动上传脚本时使用的短命令
+  printf '%s _import %s\n' "$BIN" "$(tar -C "$1" -czf - . | base64 | tr -d '\n')"
+}
+show_manual() { # show_manual 节点 配置包目录
+  warn "$1 是手动节点：请登录该机器，以 root 粘贴执行下面整行命令（会自动尝试控制端/GitHub/CDN/镜像下载脚本）："
+  echo; printf '%s\n' "${GRN}$(manual_command "$2")${RST}"; echo
+  info "若该机器完全无法下载：先用 SFTP 把 wgr.sh 上传为 $BIN（chmod +x），再只执行下面这条："
+  printf '%s\n' "${DIM}$(manual_short "$2")${RST}"
+  info "命令包含私钥，请勿泄露。更推荐把该节点改为「被控端接入」模式：只需执行一次，以后自动同步。"
 }
 
 deploy_node() { # deploy_node 节点
@@ -929,10 +1254,14 @@ deploy_node() { # deploy_node 节点
         err "推送到 $n 失败"; rc=1
       fi
       ;;
+    agent)
+      server_ensure || { rm -rf "$tmp"; return 1; }
+      agent_publish "$n"; h=$PUB_HASH
+      ok "已发布 $n 的新配置，被控端会在 30 秒内自动拉取"
+      if [ -z "${DEPLOY_BATCH:-}" ]; then agent_wait "$n" || rc=1; else AGENT_PENDING+=("$n"); fi
+      ;;
     manual)
-      warn "$n 是手动节点：请 SSH 登录该机器，以 root 粘贴执行下面整行命令："
-      echo; printf '%s\n' "${GRN}$(manual_command "$tmp/b")${RST}"; echo
-      info "该命令包含私钥，请勿泄露。若机器无法访问 GitHub，可在控制端先 export WGR_GH_PROXY=加速前缀 再导出。"
+      show_manual "$n" "$tmp/b"
       ;;
   esac
   rm -rf "$tmp"
@@ -948,15 +1277,472 @@ deploy_all() {
     [ -n "${CHAIN_ERR[$c]}" ] && { warn "链路 $c 配置无效，将跳过：${CHAIN_ERR[$c]}"; bad=1; }
   done
   local n ok_n=() fail_n=()
+  DEPLOY_BATCH=1; AGENT_PENDING=()
   for n in "${NODES[@]}"; do
     if deploy_node "$n"; then ok_n+=("$n"); else fail_n+=("$n"); fi
   done
+  unset DEPLOY_BATCH
+  if [ ${#AGENT_PENDING[@]} -gt 0 ]; then
+    echo; agent_wait "${AGENT_PENDING[@]}"
+    local keep=()
+    for n in "${ok_n[@]}"; do [[ " ${AGENT_FAILED[*]} " == *" $n "* ]] && fail_n+=("$n") || keep+=("$n"); done
+    ok_n=("${keep[@]}")
+  fi
+  echo; show_fw_checklist
   echo; hr
   [ ${#ok_n[@]} -gt 0 ] && ok "成功: ${ok_n[*]}"
   [ ${#fail_n[@]} -gt 0 ] && err "失败: ${fail_n[*]}"
   write_outputs
   [ ${#fail_n[@]} -eq 0 ] && rm -f "$CTL/state/dirty"
   [ ${#fail_n[@]} -eq 0 ]
+}
+
+# ============================================================
+#  控制端：接入服务（被控端无需 SSH，主动拉取配置 / 上报状态）
+# ============================================================
+SRV_ENV=$CTL/server.env
+srv_load()    { SRV_PORT=; SRV_HOST=; [ -f "$SRV_ENV" ] && . "$SRV_ENV"; }
+srv_enabled() { srv_load; [ -n "$SRV_PORT" ] && [ -n "$SRV_HOST" ]; }
+srv_url()     { srv_load; echo "http://$SRV_HOST:$SRV_PORT"; }
+gen_key()     { head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+
+server_write_py() {
+  cat > "$CTL/server.py" <<'PY'
+# WireGuard-Relay 控制端接入服务：只提供加密配置包下载与加密状态上报，不执行任何命令
+import os, re, sys, socketserver, http.server
+PORT, ROOT = int(sys.argv[1]), sys.argv[2]
+ID = re.compile(r'^[a-f0-9]{32}$'); FN = re.compile(r'^[A-Za-z0-9._-]{1,80}$')
+class H(http.server.BaseHTTPRequestHandler):
+    server_version = 'wgrelay'; sys_version = ''
+    def log_message(self, *a): pass
+    def reply(self, code, body=b'', ctype='application/octet-stream'):
+        self.send_response(code); self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body))); self.end_headers()
+        if self.command != 'HEAD': self.wfile.write(body)
+    def do_GET(self):
+        p = self.path.split('?')[0].strip('/').split('/')
+        if p == ['ping']: return self.reply(200, b'wgrelay\n', 'text/plain')
+        if p == ['w']: f = os.path.join(ROOT, 'wgr.sh')
+        elif len(p) == 2 and p[0] == 'b' and ID.match(p[1]): f = os.path.join(ROOT, 'b', p[1])
+        elif len(p) == 2 and p[0] == 'f' and FN.match(p[1]): f = os.path.join(ROOT, 'f', p[1])
+        else: return self.reply(404)
+        try:
+            with open(f, 'rb') as fh: data = fh.read()
+        except OSError: return self.reply(404)
+        self.reply(200, data)
+    do_HEAD = do_GET
+    def do_POST(self):
+        p = self.path.strip('/').split('/')
+        if len(p) == 2 and p[0] == 's' and ID.match(p[1]) and os.path.exists(os.path.join(ROOT, 'b', p[1])):
+            n = int(self.headers.get('Content-Length') or 0)
+            if 0 < n <= 262144:
+                data = self.rfile.read(n); t = os.path.join(ROOT, 's', p[1] + '.tmp')
+                with open(t, 'wb') as fh: fh.write(data)
+                os.replace(t, os.path.join(ROOT, 's', p[1])); return self.reply(200, b'ok')
+        self.reply(404)
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True; allow_reuse_address = True
+S(('0.0.0.0', PORT), H).serve_forever()
+PY
+}
+
+serve_sync_script() {
+  srv_enabled || return 0
+  mkdir -p "$CTL/serve"
+  [ -f "$BIN" ] && ! cmp -s "$BIN" "$CTL/serve/wgr.sh" && install -m 644 "$BIN" "$CTL/serve/wgr.sh"
+  return 0
+}
+
+srv_fw() { # 放行接入服务端口（ExecStartPre 调用）
+  srv_load; [ -n "$SRV_PORT" ] || return 0
+  iptables -w -C INPUT -p tcp --dport "$SRV_PORT" -m comment --comment wgr-server -j ACCEPT 2>/dev/null \
+    || iptables -w -I INPUT 1 -p tcp --dport "$SRV_PORT" -m comment --comment wgr-server -j ACCEPT 2>/dev/null
+  if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
+    firewall-cmd -q --add-port="$SRV_PORT/tcp" 2>/dev/null; firewall-cmd -q --permanent --add-port="$SRV_PORT/tcp" 2>/dev/null
+  fi
+  return 0
+}
+
+server_start() {
+  srv_load
+  need_cmds python3:python3 openssl:openssl iptables:iptables || return 1
+  mkdir -p "$CTL/serve/b" "$CTL/serve/s" "$CTL/serve/f"; chmod 700 "$CTL/serve"
+  server_write_py; serve_sync_script
+  cat > /etc/systemd/system/wgrelay-server.service <<EOF
+$MARK
+[Unit]
+Description=WireGuard-Relay controller agent service (port $SRV_PORT)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStartPre=-$BIN _srvfw
+ExecStart=/usr/bin/env python3 $CTL/server.py $SRV_PORT $CTL/serve
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload; systemctl enable wgrelay-server >/dev/null 2>&1; systemctl restart wgrelay-server
+  local i; for i in 1 2 3 4 5; do curl -fsS --max-time 2 "http://127.0.0.1:$SRV_PORT/ping" >/dev/null 2>&1 && break; sleep 1; done
+  if curl -fsS --max-time 3 "http://127.0.0.1:$SRV_PORT/ping" >/dev/null 2>&1; then
+    ok "控制端接入服务已运行：$(srv_url)"
+    warn "请在控制端的云防火墙/安全组放行 ${BLD}TCP $SRV_PORT${RST}（被控端需要访问它）"
+  else
+    err "接入服务启动失败："; journalctl -u wgrelay-server -n 15 --no-pager 2>/dev/null; return 1
+  fi
+}
+
+server_setup() {
+  title "设置控制端接入服务"
+  cat <<EOF
+  被控端无需开放 SSH：它们只需能访问本控制端的一个 TCP 端口，就会每 30 秒
+  ${BLD}主动拉取${RST}加密配置并上报状态。配置包使用每台机器独立的密钥加密（AES-256）。
+EOF
+  srv_load
+  local ln dp a
+  ln=$(local_node); dp=${NV[$ln.N_PUB]}
+  [ -z "$SRV_HOST" ] && SRV_HOST=${dp:-$(detect_pub_local)}
+  ask SRV_HOST "被控端访问本控制端使用的公网 IP/域名" "$SRV_HOST"
+  [ -z "$SRV_HOST" ] && { err "地址不能为空"; return 1; }
+  while :; do ask a "接入服务端口（TCP）" "${SRV_PORT:-$SRV_PORT_DEFAULT}"; valid_port "$a" && break; err "端口无效"; done
+  local old_port=$SRV_PORT
+  if [ -n "$old_port" ] && [ "$old_port" != "$a" ]; then
+    iptables -w -D INPUT -p tcp --dport "$old_port" -m comment --comment wgr-server -j ACCEPT 2>/dev/null
+  fi
+  SRV_PORT=$a
+  kv_save "$SRV_ENV" SRV_HOST SRV_PORT
+  server_start
+}
+
+server_ensure() {
+  if srv_enabled; then
+    systemctl is-active -q wgrelay-server 2>/dev/null || server_start
+    return
+  fi
+  if [ -t 0 ]; then server_setup; else err "尚未设置控制端接入服务，请在菜单「工具箱 → 控制端接入服务」中设置"; return 1; fi
+}
+
+ss_prefetch() { # 为被控端缓存 shadowsocks-rust（被控端无需访问 GitHub）
+  local t ver u f
+  for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+    f="$CTL/serve/f/ss-$t.tar.xz"; [ -s "$f" ] && continue
+    [ -z "$ver" ] && { ver=$(curl -fsSL --max-time 8 https://api.github.com/repos/shadowsocks/shadowsocks-rust/releases/latest 2>/dev/null | grep -m1 '"tag_name"' | cut -d'"' -f4); ver=${ver:-$SS_FALLBACK_VER}; }
+    info "控制端缓存 shadowsocks-rust $ver ($t) 供被控端下载..."
+    for u in $(release_urls "shadowsocks/shadowsocks-rust/releases/download/${ver}/shadowsocks-${ver}.${t}.tar.xz"); do
+      if curl -fsSL --connect-timeout 10 --max-time 300 "$u" -o "$f.tmp" 2>/dev/null \
+         && [ "$(head -c 6 "$f.tmp" | od -An -tx1 | tr -d ' \n')" = fd377a585a00 ] \
+         && [ "$(stat -c %s "$f.tmp" 2>/dev/null || echo 0)" -gt 100000 ]; then
+        mv -f "$f.tmp" "$f"; break
+      fi
+    done
+    rm -f "$f.tmp"
+  done
+}
+
+agent_publish() { # agent_publish 节点 [uninstall] —— 加密发布配置包，设置 PUB_HASH
+  local n=$1 key=${NV[$1.N_AGENT_KEY]} id tmp h
+  [ -n "$key" ] || { err "$n 缺少接入密钥"; return 1; }
+  id=$(agent_id "$key"); mkdir -p "$CTL/serve/b" "$CTL/serve/s" "$CTL/serve/f"
+  serve_sync_script
+  tmp=$(mktemp -d); compile_node "$n" "$tmp/b"; h=$(bundle_hash "$tmp/b")
+  {
+    echo "HASH='$h'"
+    echo "SCRIPT_SHA='$(sha256sum "$CTL/serve/wgr.sh" | cut -c1-64)'"
+    echo "CTL_VERSION='$VERSION'"
+    [ "${2:-}" = uninstall ] && echo "UNINSTALL=1"
+  } > "$tmp/b/meta"
+  tar -C "$tmp/b" -czf - . | seal "$key" > "$CTL/serve/b/$id.tmp" && mv -f "$CTL/serve/b/$id.tmp" "$CTL/serve/b/$id"
+  rm -rf "$tmp"
+  [ "${2:-}" = uninstall ] && return 0
+  [ "${NV[$n.N_EXIT_SS]}" = 1 ] && ss_prefetch
+  PUB_HASH=$h; mkdir -p "$CTL/state"; echo "$h" > "$CTL/state/$n.hash"
+}
+
+agent_status() { # 解密被控端上报的状态；超过 120 秒未上报输出 STALE
+  local n=$1 key=${NV[$1.N_AGENT_KEY]} f out age
+  f="$CTL/serve/s/$(agent_id "$key")"
+  [ -s "$f" ] || { echo "NEVER"; return; }
+  out=$(unseal "$key" < "$f") || { echo "BADSIG"; return; }
+  age=$(( $(date +%s) - $(stat -c %Y "$f") ))
+  if [ $age -gt 120 ]; then echo "STALE $age"; else printf '%s\n' "$out"; fi
+}
+
+agent_wait() { # agent_wait 节点... —— 等待被控端拉取并应用；失败的写入 AGENT_FAILED
+  local pend=("$@") n line t rc h still k deadline
+  AGENT_FAILED=()
+  deadline=$(( $(date +%s) + 150 ))
+  info "等待被控端拉取新配置（每 30 秒检查一次，首次部署需安装依赖可能更久；按任意键跳过等待）"
+  while [ ${#pend[@]} -gt 0 ] && [ "$(date +%s)" -lt $deadline ]; do
+    still=()
+    for n in "${pend[@]}"; do
+      line=$(agent_status "$n" | awk '$1=="AGENT"'); read -r _ t rc h <<<"$line"
+      if [ -n "$h" ] && [ "$h" = "$(cat "$CTL/state/$n.hash" 2>/dev/null)" ]; then
+        printf '\r\033[K'
+        if [ "$rc" = 0 ]; then ok "$n 已自动应用新配置"
+        else err "$n 应用配置失败，节点日志："; agent_status "$n" | sed -n 's/^LOG /     /p'; AGENT_FAILED+=("$n"); fi
+      else still+=("$n"); fi
+    done
+    pend=("${still[@]}")
+    if [ ${#pend[@]} -gt 0 ]; then
+      printf '\r\033[K  ⏳ 等待 %s 拉取... 剩余 %ss' "${pend[*]}" $(( deadline - $(date +%s) ))
+      k=""; if [ -t 0 ]; then read -rsn1 -t 3 k </dev/tty && break; else sleep 3; fi
+    fi
+  done
+  printf '\r\033[K'
+  for n in "${pend[@]}"; do
+    case $(agent_status "$n" | head -1) in
+      NEVER) warn "$n 还没有接入：请在 $n 上执行接入命令（节点管理 → 显示被控端接入命令）" ;;
+      STALE*) warn "$n 当前离线（无法访问控制端），上线后会自动同步" ;;
+      *) warn "$n 尚未完成拉取，稍后会自动同步；也可在 $n 上执行 wgr sync 立即同步" ;;
+    esac
+    AGENT_FAILED+=("$n")
+  done
+  [ ${#AGENT_FAILED[@]} -eq 0 ]
+}
+
+join_command() { # 被控端一次性接入命令（只访问控制端）
+  local n=$1 url sha
+  url=$(srv_url); serve_sync_script
+  sha=$(sha256sum "$CTL/serve/wgr.sh" | cut -c1-64)
+  printf 'curl -fsSL %s/w -o /tmp/wgr.sh && echo "%s  /tmp/wgr.sh" | sha256sum -c --quiet && install -m 755 /tmp/wgr.sh %s && rm -f /tmp/wgr.sh && %s join %s %s\n' \
+    "$url" "$sha" "$BIN" "$BIN" "$url" "${NV[$n.N_AGENT_KEY]}"
+}
+show_join() {
+  local n=$1; srv_load
+  echo; echo "在 ${BLD}$n${RST} 上以 root 执行下面这一条命令（只访问控制端，${BLD}不需要 GitHub、不需要 SSH${RST}）："; echo
+  printf '%s\n' "${GRN}$(join_command "$n")${RST}"; echo
+  info "只需执行一次。之后控制端的任何修改都会在 30 秒内自动同步到 $n，状态面板也能看到它的实时状态。"
+  info "前提：$n 能访问 $(srv_url)（控制端云防火墙需放行 TCP $SRV_PORT）。密钥属于敏感信息，请勿泄露。"
+}
+
+# ============================================================
+#  控制端：云防火墙放行清单（精确到每台机器、每个端口）
+# ============================================================
+fw_ports() { # fw_ports 节点 -> 每行: 协议 端口 说明
+  local X=$1 c ns hs k j o lbl proto dialers=() seen=" "
+  if [ -n "${NV[$X.N_PUB]}" ] && [ "${NV[$X.N_WG]}" = 1 ]; then
+    for c in "${CHAINS[@]}"; do
+      [ -n "${CHAIN_ERR[$c]}" ] && continue
+      read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
+      for ((j = 0; j < ${#hs[@]}; j++)); do
+        [ "${hs[j]}" = wg ] || continue
+        o=""; [ "${ns[j]}" = "$X" ] && o=${ns[j+1]}; [ "${ns[j+1]}" = "$X" ] && o=${ns[j]}
+        [ -n "$o" ] && [[ $seen != *" $o "* ]] && { seen+="$o "; dialers+=("$o"); }
+      done
+    done
+    [ ${#dialers[@]} -gt 0 ] && echo "UDP ${NV[$X.N_WG_PORT]} WireGuard骨干（供 ${dialers[*]} 连入）"
+  fi
+  for c in "${CHAINS[@]}"; do
+    [ -n "${CHAIN_ERR[$c]}" ] && continue
+    read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
+    k=$(( ${#ns[@]} - 1 )); lbl=$(proxy_name "$c")
+    [ "${CV[$c.C_SVC]}" = wg ] && proto=UDP || proto=TCP+UDP
+    for ((j = 0; j <= k; j++)); do
+      [ "${ns[j]}" = "$X" ] || continue
+      if [ $j -eq 0 ] && [ $k -gt 0 ]; then echo "$proto ${CV[$c.C_PORT]} 链路「$lbl」入口（Surge 连入）"
+      elif [ $j -gt 0 ] && [ $j -lt $k ] && [ "${hs[j-1]}" = direct ]; then echo "$proto ${CV[$c.C_PORT]} 链路「$lbl」中转（${ns[j-1]} 直转连入）"
+      elif [ $j -eq $k ] && [ $k -eq 0 ]; then echo "$proto $(svc_port "$X" "${CV[$c.C_SVC]}") 链路「$lbl」落地（Surge 直连）"
+      elif [ $j -eq $k ] && [ "${hs[j-1]}" = direct ]; then echo "$proto $(svc_port "$X" "${CV[$c.C_SVC]}") 链路「$lbl」落地（${ns[j-1]} 直转连入）"
+      fi
+    done
+  done
+  if [ -f "$CTL/forwards/$X.list" ]; then
+    awk '{p=toupper($1); if(p=="BOTH")p="TCP+UDP"; print p, $2, "普通转发 → " $3 ":" $4}' "$CTL/forwards/$X.list"
+  fi
+  if [ "${NV[$X.N_MODE]}" = local ] && srv_enabled; then echo "TCP $SRV_PORT 控制端接入服务（被控端拉取配置）"; fi
+}
+
+show_fw_checklist() {
+  load_all
+  title "云防火墙 / 安全组放行清单"
+  echo "  ${DIM}只列出必须允许「外部主动连入」的端口；没有公网入口的机器只主动连出，无需放行。${RST}"
+  echo "  ${YLW}请在云厂商控制台逐个核对端口号与协议（例如 UDP 51820 不要写成 51280）。${RST}"
+  local n lines proto port desc
+  for n in "${NODES[@]}"; do
+    lines=$(fw_ports "$n")
+    echo; printf '  %s %s\n' "${BLD}▸ $n${RST}" "${DIM}(${NV[$n.N_PUB]:-无公网入口})${RST}"
+    if [ -z "$lines" ]; then echo "     ${GRN}无需放行任何入站端口${RST}"; continue; fi
+    while read -r proto port desc; do printf '     %s %s %s\n' "$(pad "$proto" 8)" "$(pad "$port" 6)" "${DIM}$desc${RST}"; done <<<"$lines"
+  done
+}
+
+# ============================================================
+#  控制端：链路实测 + 故障诊断
+# ============================================================
+probe_wg() { # probe_wg 目标IP 端口 落地公钥 探测私钥 探测地址 落地网关 -> "ok 延迟 外网延迟" | "hs - 外网" | "fail 原因"
+  local ip=$1 p=$2 pub=$3 priv=$4 addr=$5 gw=$6 pns="wgrp$$" r rtt hs inet
+  has wg && has ip || { echo "fail 控制端缺少 wireguard-tools/iproute2"; return; }
+  ip link del wgrp0 2>/dev/null; ip netns del "$pns" 2>/dev/null
+  ip netns add "$pns" 2>/dev/null || { echo "fail 控制端无法创建网络命名空间（容器/OpenVZ 限制）"; return; }
+  if ip link add wgrp0 type wireguard 2>/dev/null; then
+    wg set wgrp0 private-key <(printf '%s' "$priv") peer "$pub" endpoint "$ip:$p" allowed-ips 0.0.0.0/0
+    ip link set wgrp0 netns "$pns"
+    ip -n "$pns" addr add "$addr/32" dev wgrp0
+    ip -n "$pns" link set lo up; ip -n "$pns" link set wgrp0 mtu 1280 up
+    ip -n "$pns" route add default dev wgrp0
+    rtt=$(ip netns exec "$pns" ping -c 4 -i 0.3 -W 2 -q "$gw" 2>/dev/null | awk -F/ '/^rtt|^round/{printf "%.0f",$5}')
+    hs=$(ip netns exec "$pns" wg show wgrp0 latest-handshakes 2>/dev/null | awk '{print $2}')
+    inet=$(ip netns exec "$pns" bash -c 'for t in 1.1.1.1 8.8.8.8 223.5.5.5; do s=$(date +%s%N); timeout 5 bash -c "exec 3<>/dev/tcp/$t/443" 2>/dev/null && { echo $(( ($(date +%s%N) - s) / 1000000 )); exit; }; done' 2>/dev/null)
+    if [ -n "$rtt" ]; then r="ok $rtt ${inet:--}"
+    elif [ "${hs:-0}" -gt 0 ]; then r="hs - ${inet:--}"
+    else r="fail 握手超时"; fi
+  else
+    r="fail 控制端内核不支持 WireGuard，无法实测 WG 链路"
+  fi
+  ip netns del "$pns" 2>/dev/null; ip link del wgrp0 2>/dev/null
+  echo "$r"
+}
+
+node_fwd_up() { # 读取节点上某链路的转发计数（仅本机/SSH 节点可实时读取）
+  local n=$1 tag=$2
+  case ${NV[$n.N_MODE]} in
+    local) status_local 2>/dev/null ;;
+    ssh) rsh "$n" "$BIN _status" </dev/null 2>/dev/null ;;
+    *) return ;;
+  esac | awk -v t="$tag" '$1=="FWD" && $2==t {print $3, $4}'
+}
+
+chain_test() { # chain_test 链路 -> 0 通过
+  local c=$1 ns hs k entry exit svc h p ip via ln b r before after t0 t1
+  read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
+  k=$(( ${#ns[@]} - 1 )); entry=${ns[0]}; exit=${ns[k]}; svc=${CV[$c.C_SVC]}
+  printf '\n%s  %s[%s]%s\n     %s\n' "${BLD}▶ $(proxy_name "$c")${RST}" "$MAG" "$(svc_label "$svc")" "$RST" "$(chain_path_plain "$c")"
+  if [ -n "${CHAIN_ERR[$c]}" ]; then err "链路配置无效：${CHAIN_ERR[$c]}"; return 1; fi
+  ln=$(local_node)
+  h=$(chain_host "$c"); p=$(chain_port "$c"); via="模拟 Surge 连接 $h:$p"
+  if [ "$ln" = "$entry" ] && [ $k -gt 0 ]; then
+    b=${ns[1]}
+    if [ "${hs[0]}" = wg ]; then h=$(bb_ip "$b"); else h=${NV[$b.N_PUB]}; fi
+    if [ $k -eq 1 ]; then p=$(svc_port "$b" "$svc"); else p=${CV[$c.C_PORT]}; fi
+    via="控制端就是入口（本机发出的流量不经过本机转发规则），从第一跳开始测试 $h:$p"
+  elif [ "$ln" = "$exit" ] && [ $k -eq 0 ]; then h=127.0.0.1
+  fi
+  ip=$(resolve4 "$h")
+  echo "     ${DIM}测试方式：$via${RST}"
+  [ -z "$ip" ] && { err "无法解析 $h"; return 1; }
+  [ $k -gt 0 ] && before=$(node_fwd_up "$entry" "chain:$c")
+  if [ "$svc" = wg ]; then
+    if [ -z "${NV[$exit.N_PROBE_PRIV]}" ]; then warn "落地 $exit 缺少探测密钥，请先「同步全部」后再测试"; return 1; fi
+    r=$(probe_wg "$ip" "$p" "${NV[$exit.N_EXIT_WG_PUB]}" "${NV[$exit.N_PROBE_PRIV]}" "$CL_NET.${NV[$exit.N_ID]}.254" "$CL_NET.${NV[$exit.N_ID]}.1")
+    set -- $r
+    case $1 in
+      ok) ok "WireGuard 握手成功，经整条链路到落地延迟 ${BLD}${2}ms${RST}$([ "$3" != - ] && echo "，经落地访问外网正常（TCP 建连 ${3}ms）" || echo "，${YLW}但经落地访问外网失败（检查落地机能否出网 / NAT）${RST}")"; return 0 ;;
+      hs) ok "WireGuard 握手成功（落地禁 ping 网关）$([ "$3" != - ] && echo "，经落地访问外网正常（TCP 建连 ${3}ms）")"; return 0 ;;
+      *) shift; err "WireGuard 连接失败：$*" ;;
+    esac
+  else
+    t0=$(date +%s%N)
+    if timeout 6 bash -c "exec 3<>/dev/tcp/$ip/$p" 2>/dev/null; then
+      t1=$(date +%s%N); ok "TCP 经整条链路连接到落地 SS2022 成功，耗时 ${BLD}$(( (t1 - t0) / 1000000 ))ms${RST}"; return 0
+    fi
+    err "TCP 连接失败（超时或被拒绝）"
+  fi
+  [ $k -gt 0 ] && after=$(node_fwd_up "$entry" "chain:$c")
+  chain_diagnose "$c" "$before" "$after"
+  return 1
+}
+
+chain_diagnose() { # chain_diagnose 链路 入口计数(前) 入口计数(后)
+  local c=$1 before=$2 after=$3 ns hs k j a b n d hints=() lst st hsv proto port entry exit
+  read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
+  k=$(( ${#ns[@]} - 1 )); entry=${ns[0]}; exit=${ns[k]}
+  info "正在收集链路上各节点状态以定位问题..."
+  d=$(mktemp -d); collect_status "$d"; parse_status "$d"; rm -rf "$d"
+  local now; now=$(date +%s)
+  for n in "${ns[@]}"; do
+    if [ -z "${S[$n.ok]}" ]; then
+      case ${NV[$n.N_MODE]} in
+        manual) hints+=("$n 是手动节点，控制端看不到它的状态：请在 $n 上执行 ${BLD}wgr check${RST} 自检；并确认已执行过最新的部署命令（改动后需要重新粘贴）") ;;
+        agent)  hints+=("$n 被控端未在线上报：请在 $n 上执行 ${BLD}wgr check${RST}，确认能访问 $(srv_url)") ;;
+        ssh)    hints+=("无法 SSH 获取 $n 的状态（SSH 不通或尚未部署）") ;;
+        *)      hints+=("本机节点 $n 尚未部署") ;;
+      esac
+      continue
+    fi
+    [ "${S[$n.fwdon]}" = 0 ] && hints+=("$n 的内核 IP 转发被关闭（net.ipv4.ip_forward=0）：重新同步即可修复")
+    [ "${S[$n.rules]}" = missing ] && hints+=("$n 的转发规则丢失（可能被其他防火墙程序清空）：重新同步")
+    [ "${NV[$n.N_MODE]}" = agent ] && [ "${S[$n.agent]##* }" != "$(cat "$CTL/state/$n.hash" 2>/dev/null)" ] && hints+=("$n 还没有应用最新配置（被控端拉取中），稍后再测")
+  done
+  for ((j = 0; j < k; j++)); do
+    a=${ns[j]}; b=${ns[j+1]}
+    if [ "${hs[j]}" = wg ]; then
+      hsv=""; local obs_now=$now
+      if [ -n "${S[$a.ok]}" ]; then read -r hsv _ <<<"${S[$a.peer.wgr0.${NV[$b.N_WG_PUB]}]:-0}"; obs_now=${S[$a.now]:-$now}; fi
+      if [ "${hsv:-0}" = 0 ] && [ -n "${S[$b.ok]}" ]; then read -r hsv _ <<<"${S[$b.peer.wgr0.${NV[$a.N_WG_PUB]}]:-0}"; obs_now=${S[$b.now]:-$now}; fi
+      if [ -z "${S[$a.ok]}${S[$b.ok]}" ]; then continue; fi
+      st=$(hs_state "${hsv:-0}" "$obs_now")
+      if [ "$st" = dead ]; then
+        lst=()
+        [ -n "${NV[$b.N_PUB]}" ] && lst+=("$b 放行 UDP ${NV[$b.N_WG_PORT]}（$a 主动连接它）")
+        [ -n "${NV[$a.N_PUB]}" ] && lst+=("$a 放行 UDP ${NV[$a.N_WG_PORT]}（$b 主动连接它）")
+        hints+=("$a ⇄ $b 的 WireGuard 隧道没有握手：请在云防火墙确认 $(IFS='/'; echo "${lst[*]}")；两端都需已部署最新配置")
+      fi
+    else
+      [ "${CV[$c.C_SVC]}" = wg ] && proto=UDP || proto=TCP+UDP
+      [ $((j + 1)) -eq $k ] && port=$(svc_port "$b" "${CV[$c.C_SVC]}") || port=${CV[$c.C_PORT]}
+      hints+=("$a → $b 为 iptables 直转：请确认 $b（${NV[$b.N_PUB]}）的云防火墙放行 $proto $port")
+    fi
+  done
+  if [ -n "${S[$exit.ok]}" ]; then
+    [ "${CV[$c.C_SVC]}" = wg ] && [ "${S[$exit.if.wgc0]}" != up ] && hints+=("落地 $exit 的 WireGuard 落地接口 wgc0 未运行：在 $exit 上执行 wgr check")
+    [ "${CV[$c.C_SVC]}" = ss ] && [ "${S[$exit.svc.ss]}" != up ] && hints+=("落地 $exit 的 Shadowsocks 服务未运行：在 $exit 上执行 journalctl -u wgr-ss -n 30")
+  fi
+  if [ $k -gt 0 ] && [ -n "$before" ] && [ -n "$after" ]; then
+    local bu bd au ad; read -r bu bd <<<"$before"; read -r au ad <<<"$after"
+    [ "${CV[$c.C_SVC]}" = wg ] && proto=UDP || proto=TCP
+    if [ "$au" = "$bu" ]; then
+      hints=("${BLD}入口 $entry 完全没有收到测试流量${RST}：请在 $entry 的云防火墙放行 $proto ${CV[$c.C_PORT]}（逐位核对端口号）" "${hints[@]}")
+    elif [ "$ad" = "$bd" ]; then
+      hints=("入口 $entry 已收到并转发流量，但没有任何回包：问题在 $entry 之后的链路" "${hints[@]}")
+    fi
+  elif [ $k -gt 0 ] && [ ${#hints[@]} -eq 0 ]; then
+    hints+=("各节点状态正常但仍不通，最常见原因是入口 $entry 的云防火墙未放行链路端口 ${CV[$c.C_PORT]}（协议 $([ "${CV[$c.C_SVC]}" = wg ] && echo UDP || echo TCP+UDP)），请逐位核对")
+  fi
+  [ ${#hints[@]} -eq 0 ] && hints+=("未发现明显问题，请在链路上各节点执行 wgr check 自检")
+  echo "  ${BLD}${YLW}可能的原因 / 解决办法：${RST}"
+  local i=1 x
+  for x in "${hints[@]}"; do printf '   %s %s\n' "${YLW}$i.${RST}" "$x"; i=$((i + 1)); done
+}
+
+test_all() {
+  load_all
+  title "链路实测（从控制端模拟 Surge 客户端，真实走完整条链路）"
+  [ ${#CHAINS[@]} -eq 0 ] && { warn "还没有链路"; return 1; }
+  local c pass=0 fail=0
+  for c in "${CHAINS[@]}"; do if chain_test "$c"; then pass=$((pass + 1)); else fail=$((fail + 1)); fi; done
+  echo; hr
+  [ $fail = 0 ] && ok "全部 $pass 条链路测试通过" || warn "通过 $pass 条，失败 $fail 条（见上方原因提示）"
+  [ $fail = 0 ]
+}
+
+show_offline_help() {
+  cls; title "机器无法访问 GitHub 时如何部署"
+  cat <<EOF
+
+  ${BLD}① 控制端（第一台机器）安装${RST} —— 以下任选一条可用的即可：
+     ${GRN}bash <(curl -fsSL https://fastly.jsdelivr.net/gh/$REPO@main/wgr.sh)${RST}
+     ${GRN}bash <(curl -fsSL https://gcore.jsdelivr.net/gh/$REPO@main/wgr.sh)${RST}
+     ${GRN}bash <(curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/$REPO/main/wgr.sh)${RST}
+     ${DIM}都不行时：在电脑上下载 wgr.sh，用 SFTP 上传到 /root，执行 bash /root/wgr.sh${RST}
+
+  ${BLD}② 其他机器（推荐）：被控端接入${RST}
+     节点管理 → 添加节点 → 选择「无需 SSH，在该机执行一条接入命令」。
+     生成的命令${BLD}只访问控制端${RST}，脚本、配置、shadowsocks-rust 全部由控制端提供，
+     完全不需要 GitHub，也不需要 SSH。之后控制端的修改会自动同步。
+
+  ${BLD}③ 完全手动节点${RST}
+     导出的命令会自动依次尝试：控制端 → GitHub → jsDelivr CDN → 镜像。
+     若都无法下载：先 SFTP 上传 wgr.sh 为 /usr/local/bin/wgr 并 chmod +x，再执行导出的短命令
+     /usr/local/bin/wgr _import <配置包>
+
+  ${BLD}④ 自定义加速前缀${RST}（对脚本与 shadowsocks-rust 下载都生效）
+     export WGR_GH_PROXY=https://你的加速域名/   然后再运行 wgr
+EOF
+  if srv_enabled; then
+    echo; echo "  ${BLD}本控制端已提供脚本下载：${RST}${GRN}curl -fsSL $(srv_url)/w -o /usr/local/bin/wgr && chmod +x /usr/local/bin/wgr${RST}"
+  fi
 }
 
 # ============================================================
@@ -1085,7 +1871,7 @@ write_outputs() {
 # ============================================================
 #  控制端：展示（节点表 / 拓扑图）
 # ============================================================
-mode_label() { case $1 in local) echo "本机" ;; ssh) echo "SSH" ;; *) echo "手动" ;; esac; }
+mode_label() { case $1 in local) echo "本机" ;; ssh) echo "SSH" ;; agent) echo "被控端" ;; *) echo "手动" ;; esac; }
 
 print_nodes() {
   if [ ${#NODES[@]} -eq 0 ]; then echo "  ${DIM}（暂无节点）${RST}"; return; fi
@@ -1200,6 +1986,7 @@ ask_exit() { # 设置 N_EXIT_*
   if [ "$N_EXIT_WG" = 1 ]; then
     ask_port N_EXIT_WG_PORT "WireGuard 落地监听 UDP 端口" "${N_EXIT_WG_PORT:-51821}" "${N_SSH_PORT:-22}" $wgp
     if [ -z "$N_EXIT_WG_PRIV" ]; then N_EXIT_WG_PRIV=$(wg genkey); N_EXIT_WG_PUB=$(printf '%s' "$N_EXIT_WG_PRIV" | wg pubkey); fi
+    if [ -z "$N_PROBE_PRIV" ]; then N_PROBE_PRIV=$(wg genkey); N_PROBE_PUB=$(printf '%s' "$N_PROBE_PRIV" | wg pubkey); fi
   fi
   if [ "$N_EXIT_SS" = 1 ]; then
     ask_port N_SS_PORT "Shadowsocks 2022 监听端口" "${N_SS_PORT:-$(rand_port)}" "${N_SSH_PORT:-22}" $wgp ${N_EXIT_WG_PORT:+$N_EXIT_WG_PORT}
@@ -1228,7 +2015,7 @@ ask_wg() {
   if [ "$N_WG" = 1 ]; then
     ask_port N_WG_PORT "WireGuard 骨干隧道监听 UDP 端口" "${N_WG_PORT:-51820}" "${N_SSH_PORT:-22}"
     if [ -z "$N_WG_PRIV" ]; then N_WG_PRIV=$(wg genkey); N_WG_PUB=$(printf '%s' "$N_WG_PRIV" | wg pubkey); fi
-    N_MTU=${N_MTU:-1420}
+    N_MTU=${N_MTU:-1380}
   fi
 }
 
@@ -1254,8 +2041,9 @@ node_add() {
   local has_local=0; local_node >/dev/null && has_local=1
   echo "  该节点如何管理？"
   [ $has_local = 0 ] && echo "   1) 就是当前这台机器（本机）"
-  echo "   2) 远程机器，通过 SSH 一键管理（推荐）"
-  echo "   3) 远程机器，控制端无法 SSH 连接 —— 生成命令到该机手动粘贴"
+  echo "   2) 远程机器，通过 SSH 一键管理（需要 SSH 密码或密钥）"
+  echo "   3) 远程机器，${BLD}无需 SSH${RST}：在该机执行一条接入命令，之后自动同步、可看实时状态（推荐）"
+  echo "   4) 远程机器，完全手动：每次改动后到该机粘贴命令（该机连控制端也访问不了时使用）"
   d=2; [ $has_local = 0 ] && [ ${#NODES[@]} -eq 0 ] && d=1
   ask m "请选择" "$d"
   [ "$m" = 1 ] && [ $has_local = 1 ] && m=2
@@ -1263,7 +2051,8 @@ node_add() {
   case $m in
     1) N_MODE=local; N_SSH_PORT=$(ss -tlnp 2>/dev/null | awk '/sshd/{split($4,a,":"); print a[length(a)]; exit}')
        info "正在检测本机公网 IPv4..."; detected=$(detect_pub_local) ;;
-    3) N_MODE=manual ;;
+    3) N_MODE=agent; server_ensure || return 1; N_AGENT_KEY=$(gen_key) ;;
+    4) N_MODE=manual ;;
     *) N_MODE=ssh; ask_ssh
        NV[$N_NAME.N_SSH_HOST]=$N_SSH_HOST; NV[$N_NAME.N_SSH_PORT]=$N_SSH_PORT; NV[$N_NAME.N_SSH_USER]=$N_SSH_USER
        if ssh_test "$N_NAME"; then ok "SSH 免密连接正常"
@@ -1280,8 +2069,14 @@ node_add() {
   ask_wg
   ask_exit
   node_save; mark_dirty
+  local newn=$N_NAME mode=$N_MODE
   load_all
-  ok "已添加节点 ${BLD}$N_NAME${RST}"
+  ok "已添加节点 ${BLD}$newn${RST}"
+  if [ "$mode" = agent ]; then
+    agent_publish "$newn"
+    show_join "$newn"
+    if yesno "现在去 $newn 上执行这条命令，然后在这里等待它接入？" y; then agent_wait "$newn"; fi
+  fi
 }
 
 node_pick() { # node_pick 提示 -> PICKED
@@ -1306,21 +2101,29 @@ node_edit() {
   load_all; title "编辑节点"
   node_pick "选择要编辑的节点" || return
   node_load "$PICKED"
-  echo "   1) SSH 连接信息   2) 公网入站地址   3) WireGuard 开关/端口   4) 落地服务   5) 骨干隧道 MTU（当前 ${N_MTU:-1420}）"
+  echo "   1) SSH 连接信息   2) 公网入站地址   3) WireGuard 开关/端口   4) 落地服务   5) 骨干隧道 MTU（当前 ${N_MTU:-1380}）"
   local m; ask m "要修改哪一项" 2
   case $m in
-    1) [ "$N_MODE" = local ] && { warn "本机节点无需 SSH"; return; }
-       echo "   1) SSH 管理  2) 手动粘贴"; local mm; ask mm "管理方式" "$([ "$N_MODE" = manual ] && echo 2 || echo 1)"
-       if [ "$mm" = 2 ]; then N_MODE=manual; else N_MODE=ssh; ask_ssh; fi ;;
+    1) [ "$N_MODE" = local ] && { warn "本机节点无需切换"; return; }
+       echo "   1) SSH 管理   2) 被控端接入（无需 SSH，推荐）   3) 完全手动粘贴"
+       local mm cur=1; [ "$N_MODE" = agent ] && cur=2; [ "$N_MODE" = manual ] && cur=3
+       ask mm "管理方式" "$cur"
+       case $mm in
+         2) N_MODE=agent; server_ensure || return; [ -z "$N_AGENT_KEY" ] && N_AGENT_KEY=$(gen_key) ;;
+         3) N_MODE=manual ;;
+         *) N_MODE=ssh; ask_ssh ;;
+       esac ;;
     2) ask_pub "$N_PUB"; [ -z "$N_PUB" ] && [ "$N_WG" != 1 ] && { info "无公网入口的机器需开启 WireGuard"; ask_wg; } ;;
     3) ask_wg ;;
     4) ask_exit ;;
-    5) local a; ask a "MTU" "${N_MTU:-1420}"; [[ $a =~ ^[0-9]+$ ]] && [ "$a" -ge 1280 ] && [ "$a" -le 1500 ] && N_MTU=$a ;;
+    5) local a; ask a "MTU" "${N_MTU:-1380}"; [[ $a =~ ^[0-9]+$ ]] && [ "$a" -ge 1280 ] && [ "$a" -le 1500 ] && N_MTU=$a ;;
     *) return ;;
   esac
   node_save; mark_dirty
+  local en=$N_NAME em=$N_MODE
   ok "已保存，请到「部署 / 同步」使改动生效"
   report_invalid
+  if [ "$m" = 1 ] && [ "$em" = agent ]; then load_all; agent_publish "$en"; show_join "$en"; fi
 }
 
 node_delete() {
@@ -1333,7 +2136,11 @@ node_delete() {
   fi
   yesno "确认删除节点 $n？" n || return
   if [ "${NV[$n.N_MODE]}" != manual ] && yesno "同时清理该服务器上已部署的 WireGuard/转发/落地服务？" y; then
-    if [ "${NV[$n.N_MODE]}" = local ]; then ( uninstall_local ); else node_exec "$n" "$BIN _uninstall" </dev/null; fi
+    case ${NV[$n.N_MODE]} in
+      local) ( uninstall_local ) ;;
+      agent) agent_publish "$n" uninstall && info "已下发卸载指令，$n 会在 30 秒内自动卸载" ;;
+      *) node_exec "$n" "$BIN _uninstall" </dev/null ;;
+    esac
   fi
   for c in "${used[@]}"; do rm -rf "$CTL/chains/$c.env" "$CTL/clients/$c"; done
   rm -f "$CTL/nodes/$n.env" "$CTL/state/$n.hash" "$CTL/forwards/$n.list" "$CTL"/links/"$n"__*.psk "$CTL"/links/*__"$n".psk
@@ -1354,6 +2161,12 @@ node_test_all() {
     case ${NV[$n.N_MODE]} in
       local) ok "$(pad "$n" 12) 本机" ;;
       manual) info "$(pad "$n" 12) 手动节点（无需 SSH）" ;;
+      agent) case $(agent_status "$n" | head -1) in
+               NEVER) warn "$(pad "$n" 12) 被控端尚未接入" ;;
+               STALE*) err "$(pad "$n" 12) 被控端离线（停止上报）" ;;
+               BADSIG) err "$(pad "$n" 12) 被控端密钥不匹配" ;;
+               *) ok "$(pad "$n" 12) 被控端在线（30 秒内有上报）" ;;
+             esac ;;
       ssh) if ssh_test "$n"; then ok "$(pad "$n" 12) SSH 正常 (${NV[$n.N_SSH_USER]}@${NV[$n.N_SSH_HOST]}:${NV[$n.N_SSH_PORT]})"
            else err "$(pad "$n" 12) SSH 失败 (${NV[$n.N_SSH_USER]}@${NV[$n.N_SSH_HOST]}:${NV[$n.N_SSH_PORT]})"; fi ;;
     esac
@@ -1363,12 +2176,15 @@ node_test_all() {
 menu_nodes() {
   while :; do
     load_all; cls; title "节点管理"; echo; print_nodes; echo
-    echo "  1) 添加节点        2) 编辑节点        3) 删除节点"
-    echo "  4) 配置 SSH 免密   5) 测试全部连接    0) 返回"
+    echo "  1) 添加节点        2) 编辑节点（含切换管理方式）    3) 删除节点"
+    echo "  4) 配置 SSH 免密   5) 测试全部连接                   6) 显示被控端接入命令"
+    echo "  0) 返回"
     local m; ask m "请选择" 0
     case $m in
       1) node_add; pause ;; 2) node_edit; pause ;; 3) node_delete; pause ;;
-      4) node_ssh_menu; pause ;; 5) node_test_all; pause ;; *) return ;;
+      4) node_ssh_menu; pause ;; 5) node_test_all; pause ;;
+      6) node_pick "选择节点" && { if [ "${NV[$PICKED.N_MODE]}" = agent ]; then server_ensure && show_join "$PICKED"; else warn "该节点不是被控端模式，可在「编辑节点 → 管理方式」中切换"; fi; }; pause ;;
+      *) return ;;
     esac
   done
 }
@@ -1583,31 +2399,49 @@ mark_dirty() { mkdir -p "$CTL/state"; touch "$CTL/state/dirty"; }
 menu_deploy() {
   while :; do
     load_all; cls; title "部署 / 同步到服务器"; echo
-    local n st
+    local n st ack line t rc h
     for n in "${NODES[@]}"; do
       st=$(node_sync_state "$n")
       case $st in
-        synced)  [ "${NV[$n.N_MODE]}" = manual ] && st="${GRN}● 已导出命令${RST} ${DIM}(请确认已在该机执行)${RST}" || st="${GRN}● 已同步${RST}" ;;
+        synced)  st="${GRN}● 已同步${RST}" ;;
         pending) st="${YLW}● 有改动待同步${RST}" ;;
         *)       st="${RED}● 从未部署${RST}" ;;
       esac
-      printf '  %s%s%s%s\n' "$(pad "${NV[$n.N_ID]}" 4)" "$(pad "$n" 12)" "$(pad "$(mode_label "${NV[$n.N_MODE]}")" 7)" "$st"
+      ack=""
+      if [ "${NV[$n.N_MODE]}" = agent ]; then
+        line=$(agent_status "$n"); read -r _ t rc h <<<"$(awk '$1=="AGENT"' <<<"$line")"
+        case $(head -1 <<<"$line") in
+          NEVER) ack="${RED}被控端未接入${RST}" ;;
+          STALE*) ack="${RED}被控端离线${RST}" ;;
+          *) if [ "$h" = "$(cat "$CTL/state/$n.hash" 2>/dev/null)" ]; then
+               [ "$rc" = 0 ] && ack="${GRN}节点已应用${RST}" || ack="${RED}节点应用失败${RST}"
+             else ack="${YLW}等待节点拉取${RST}"; fi ;;
+        esac
+      elif [ "${NV[$n.N_MODE]}" = manual ] && [ "$(node_sync_state "$n")" = synced ]; then
+        ack="${DIM}已导出命令（请确认已在该机执行）${RST}"
+      fi
+      printf '  %s%s%s%s %s\n' "$(pad "${NV[$n.N_ID]}" 4)" "$(pad "$n" 12)" "$(pad "$(mode_label "${NV[$n.N_MODE]}")" 8)" "$(pad "$st" 16)" "$ack"
     done
     [ ${#NODES[@]} -eq 0 ] && echo "  ${DIM}（暂无节点）${RST}"
     echo
     echo "  1) 一键同步全部节点（推荐）"
     echo "  2) 只同步某一台节点"
-    echo "  3) 导出某节点的手动部署命令（用于控制端无法 SSH 的机器）"
+    echo "  3) 显示某节点的接入/部署命令（被控端 / 手动节点）"
+    echo "  4) 查看云防火墙放行清单"
     echo "  0) 返回"
     local m; ask m "请选择" 1
     case $m in
-      1) if deploy_all; then rm -f "$CTL/state/dirty"; write_outputs; echo; ok "全部完成！到「Surge 配置」查看客户端配置"; fi; pause ;;
+      1) if deploy_all; then echo; ok "全部完成！建议执行「链路实测」验证"; fi; pause ;;
       2) node_pick "选择节点" && deploy_node "$PICKED"; write_outputs; pause ;;
       3) node_pick "选择节点" && {
-           local tmp; tmp=$(mktemp -d); compile_node "$PICKED" "$tmp/b"
-           echo; echo "在 ${BLD}$PICKED${RST} 上以 root 执行："; echo; echo "${GRN}$(manual_command "$tmp/b")${RST}"; echo
-           mkdir -p "$CTL/state"; bundle_hash "$tmp/b" > "$CTL/state/$PICKED.hash"; rm -rf "$tmp"; }
+           case ${NV[$PICKED.N_MODE]} in
+             agent) server_ensure && show_join "$PICKED" ;;
+             manual) local tmp; tmp=$(mktemp -d); compile_node "$PICKED" "$tmp/b"; show_manual "$PICKED" "$tmp/b"
+                     mkdir -p "$CTL/state"; bundle_hash "$tmp/b" > "$CTL/state/$PICKED.hash"; rm -rf "$tmp" ;;
+             *) info "$PICKED 由控制端直接部署，无需命令" ;;
+           esac; }
          pause ;;
+      4) show_fw_checklist; pause ;;
       *) return ;;
     esac
   done
@@ -1652,6 +2486,7 @@ collect_status() { # collect_status 目录
     case ${NV[$n.N_MODE]} in
       local)  ( status_local > "$d/$n" 2>/dev/null ) & ;;
       ssh)    ( rsh "$n" "$BIN _status" </dev/null > "$d/$n" 2>/dev/null ) & ;;
+      agent)  agent_status "$n" > "$d/$n" 2>/dev/null ;;
       *)      echo "MANUAL" > "$d/$n" ;;
     esac
   done
@@ -1674,6 +2509,12 @@ parse_status() {
         PEER)   S[$n.peer.$a.$b]="$c $e $f $g" ;;
         FWD)    S[$n.fwd.$a]="$b $c" ;;
         PING)   S[$n.ping.$a]=$b ;;
+        FWDON)  S[$n.fwdon]=$a ;;
+        AGENT)  S[$n.agent]="$a $b $c" ;;
+        STALE)  S[$n.stale]=$a ;;
+        NEVER)  S[$n.never]=1 ;;
+        BADSIG) S[$n.badsig]=1 ;;
+        LOG)    S[$n.log]+="$a $b $c $e $f $g"$'\n' ;;
       esac
     done < "$d/$n"
   done
@@ -1728,7 +2569,12 @@ render_dashboard() {
       printf '  %s%s%s%s%s%s\n' "$(pad "$n" 12)" "$(pad "$st" 10)" "$(pad "${S[$n.load]}" 7)" "$(pad "${S[$n.mem]}%" 6)" \
         "$(pad "$(fmt_uptime "${S[$n.up]}")" 10)" "${comp:-${DIM}未部署${RST}}"
     elif [ -n "${S[$n.manual]}" ]; then
-      printf '  %s%s%s\n' "$(pad "$n" 12)" "$(pad "${YLW}● 手动${RST}" 10)" "${DIM}手动节点无法远程采集，以下由相邻节点视角判断${RST}"
+      printf '  %s%s%s\n' "$(pad "$n" 12)" "$(pad "${YLW}● 手动${RST}" 10)" "${DIM}手动节点无法远程采集（可改为「被控端接入」模式）${RST}"
+    elif [ "${NV[$n.N_MODE]}" = agent ]; then
+      local why="被控端尚未接入（请在该机执行接入命令）"
+      [ -n "${S[$n.stale]}" ] && why="被控端 $(fmt_ago $(( $(date +%s) - ${S[$n.stale]} ))) 停止上报（离线或无法访问控制端）"
+      [ -n "${S[$n.badsig]}" ] && why="上报数据校验失败（接入密钥不匹配，请重新接入）"
+      printf '  %s%s%s\n' "$(pad "$n" 12)" "$(pad "${RED}● 离线${RST}" 10)" "${DIM}$why${RST}"
     else
       printf '  %s%s%s\n' "$(pad "$n" 12)" "$(pad "${RED}● 离线${RST}" 10)" "${DIM}SSH 无法连接或未部署${RST}"
     fi
@@ -1875,15 +2721,17 @@ menu_tools() {
     echo "  4) 备份控制端数据（迁移控制端用）"
     echo "  5) 更新脚本到最新版"
     echo "  6) 彻底卸载本机（含控制端数据）"
+    echo "  7) 控制端接入服务设置（被控端无需 SSH）"
+    echo "  8) 机器无法访问 GitHub 时的部署方法"
     echo "  0) 返回"
     local m n; ask m "请选择" 0
     case $m in
       1) for n in "${NODES[@]}"; do
            printf '%s ' "${BLD}$n:${RST}"
            if [ "${NV[$n.N_MODE]}" = local ]; then bash -c "$BBR_CMD"; elif [ "${NV[$n.N_MODE]}" = ssh ]; then rsh "$n" "$BBR_CMD" </dev/null || err "失败"
-           else echo; info "手动节点请执行: $BBR_CMD"; fi
+           else echo; info "请在该机执行: $BBR_CMD"; fi
          done; pause ;;
-      2) node_pick "选择节点" && { if [ "${NV[$PICKED.N_MODE]}" = local ]; then diag_local; else node_exec "$PICKED" "$BIN _diag" </dev/null; fi; }; pause ;;
+      2) node_pick "选择节点" && { case ${NV[$PICKED.N_MODE]} in local) check_local; diag_local ;; ssh) node_exec "$PICKED" "$BIN check; $BIN _diag" </dev/null ;; *) info "请在 $PICKED 上执行: wgr check" ;; esac; }; pause ;;
       3) node_pick "选择节点" && yesno "确认卸载 $PICKED 上的 WireGuard/转发/落地服务？" n && {
            if [ "${NV[$PICKED.N_MODE]}" = local ]; then ( uninstall_local ); else node_exec "$PICKED" "$BIN _uninstall" </dev/null; fi
            rm -f "$CTL/state/$PICKED.hash"; }; pause ;;
@@ -1892,6 +2740,8 @@ menu_tools() {
          info "在新控制端恢复：mkdir -p $BASE && tar -C $BASE -xzf 备份文件，然后运行 wgr"; pause ;;
       5) do_update; pause ;;
       6) yesno "确认彻底卸载本机 WireGuard-Relay（包括控制端拓扑数据）？" n && { uninstall_local all; exit 0; }; pause ;;
+      7) server_setup; pause ;;
+      8) show_offline_help; pause ;;
       *) return ;;
     esac
   done
@@ -1899,12 +2749,13 @@ menu_tools() {
 
 do_update() {
   local tmp; tmp=$(mktemp)
-  if curl -fsSL --connect-timeout 15 "${GH_PROXY}${RAW_URL}" -o "$tmp" && grep -q "WireGuard-Relay" "$tmp"; then
+  if fetch_script "$tmp"; then
     local nv; nv=$(sed -n 's/^VERSION="\(.*\)"/\1/p' "$tmp" | head -1)
     chmod 755 "$tmp"; mv -f "$tmp" "$BIN"
-    ok "已更新到 v$nv。远程节点会在下次「同步」时自动更新脚本"
+    ok "已更新到 v$nv（来源 $FETCHED_FROM）。远程节点会在下次「同步」时自动更新脚本"
+    [ -d "$CTL" ] && serve_sync_script
   else
-    rm -f "$tmp"; err "下载失败（可设置 WGR_GH_PROXY 加速前缀后重试）"
+    rm -f "$tmp"; err "所有下载来源均失败（可设置 WGR_GH_PROXY 加速前缀后重试）"
   fi
 }
 
@@ -1978,9 +2829,14 @@ EOF
 ctl_prepare() {
   need_root
   has systemctl || warn "未检测到 systemd，本机无法作为节点部署（仍可作为控制端）"
-  need_cmds wg:wireguard-tools ssh:ssh curl:curl tar:tar base64:coreutils md5sum:coreutils || die "依赖安装失败"
+  need_cmds wg:wireguard-tools ssh:ssh curl:curl tar:tar base64:coreutils md5sum:coreutils openssl:openssl || die "依赖安装失败"
   self_install >/dev/null 2>&1
   mkdir -p "$CTL"/{nodes,chains,clients,forwards,links,state,output}; chmod 700 "$CTL"
+  ctl_migrate
+  if srv_enabled; then
+    serve_sync_script
+    systemctl is-active -q wgrelay-server 2>/dev/null || server_start >/dev/null 2>&1
+  fi
 }
 
 menu_main() {
@@ -1995,9 +2851,11 @@ menu_main() {
     echo "  ${BLD}4)${RST} 部署 / 同步到服务器"
     echo "  ${BLD}5)${RST} Surge 配置 / 客户端导出"
     echo "  ${BLD}6)${RST} 实时状态面板（流量 · 握手 · 延迟）"
-    echo "  ${BLD}7)${RST} 拓扑总览"
-    echo "  ${BLD}8)${RST} 普通端口转发（单机 iptables 转发 / DDNS）"
-    echo "  ${BLD}9)${RST} 工具箱（BBR · 诊断 · 卸载 · 备份 · 更新）"
+    echo "  ${BLD}7)${RST} 链路实测 + 故障诊断（连不上时用这个）"
+    echo "  ${BLD}8)${RST} 云防火墙放行清单（每台机器要开哪些端口）"
+    echo "  ${BLD}9)${RST} 拓扑总览"
+    echo "  ${BLD}10)${RST} 普通端口转发（单机 iptables 转发 / DDNS）"
+    echo "  ${BLD}11)${RST} 工具箱（接入服务 · 无 GitHub 部署 · BBR · 卸载 · 更新）"
     echo "  ${BLD}0)${RST} 退出"
     hr
     local m d=1; [ ${#NODES[@]} -gt 0 ] && d=6
@@ -2009,9 +2867,11 @@ menu_main() {
       4) menu_deploy ;;
       5) menu_surge ;;
       6) dashboard 5 ;;
-      7) show_topology; pause ;;
-      8) menu_forwards ;;
-      9) menu_tools ;;
+      7) test_all; pause ;;
+      8) show_fw_checklist; pause ;;
+      9) show_topology; pause ;;
+      10) menu_forwards ;;
+      11) menu_tools ;;
       0|q) exit 0 ;;
     esac
   done
@@ -2020,20 +2880,29 @@ menu_main() {
 menu_node_only() {
   while :; do
     load_node_env; cls; banner; echo
-    echo "  本机是 ${BLD}节点 $NODE_NAME${RST}（由控制端管理）"; hr
-    echo "  1) 查看本机状态"
-    echo "  2) 重新应用配置"
-    echo "  3) 诊断信息"
-    echo "  4) 将本机升级为控制端（新建组网）"
-    echo "  5) 卸载本机节点"
+    echo "  本机是 ${BLD}节点 ${NODE_NAME:-（等待控制端下发配置）}${RST}"
+    if [ -f "$AGENT_ENV" ]; then
+      local AG_URL=; . "$AGENT_ENV"; local pull; pull=$(cat "$BASE/run/agent.pull" 2>/dev/null)
+      echo "  管理方式：被控端（自动从 ${AG_URL} 同步）  最近拉取：${pull%% *} $( [ -n "$pull" ] && fmt_ago "${pull##* }")"
+    fi
+    hr
+    echo "  1) 本机自检（连不上时先运行这个）"
+    echo "  2) 查看本机状态"
+    echo "  3) 立即从控制端同步（被控端）"
+    echo "  4) 重新应用当前配置"
+    echo "  5) 诊断信息（wg / iptables / 服务）"
+    echo "  6) 将本机升级为控制端（新建组网）"
+    echo "  7) 卸载本机节点"
     echo "  0) 退出"
     local m; ask m "请选择" 1
     case $m in
-      1) status_local | node_status_pretty; pause ;;
-      2) apply_local; pause ;;
-      3) diag_local; pause ;;
-      4) ctl_prepare; menu_main ;;
-      5) yesno "确认卸载？" n && { uninstall_local all; exit 0; } ;;
+      1) check_local; pause ;;
+      2) status_local | node_status_pretty; pause ;;
+      3) if [ -f "$AGENT_ENV" ]; then rm -f "$BASE/run/agent.applied" "$BASE/run/agent.fail"; AGENT_VERBOSE=1 agent_run; else warn "本机不是被控端模式"; fi; pause ;;
+      4) apply_local; pause ;;
+      5) diag_local; pause ;;
+      6) ctl_prepare; menu_main ;;
+      7) yesno "确认卸载？" n && { uninstall_local all; exit 0; } ;;
       *) exit 0 ;;
     esac
   done
@@ -2049,6 +2918,7 @@ node_status_pretty() {
       SVC) echo "服务 $a: $b" ;;
       PEER) echo "  $a 对端 ${b:0:10}… 握手 $(fmt_ago "$c" "$now")  ↓ $(human "$e")  ↑ $(human "$f")  $g" ;;
       FWD) echo "转发 $a  ↑ $(human "$b")  ↓ $(human "$c")" ;;
+      FWDON) [ "$a" = 1 ] && echo "内核转发: 已开启" || echo "内核转发: ${RED}未开启${RST}" ;;
       PING) echo "下一跳 $a 延迟 $(lat_str "$b")" ;;
     esac
   done
@@ -2059,14 +2929,14 @@ first_run() {
   echo "  欢迎使用！请选择本机的角色："; hr
   echo "  1) ${BLD}控制端${RST}：在本机创建并管理组网（推荐在入口机或任意一台 VPS 上运行）"
   echo "     本机可同时作为节点，其他机器通过 SSH 一键部署"
-  echo "  2) ${BLD}仅作为节点${RST}：等待控制端通过 SSH 推送，或粘贴控制端导出的命令"
+  echo "  2) ${BLD}仅作为节点${RST}：在控制端添加本机后，执行控制端给出的接入命令即可（无需 SSH）"
   echo "  0) 退出"
   local m; ask m "请选择" 1
   case $m in
     1) ctl_prepare; wizard; pause; menu_main ;;
     2) need_root; self_install
        ok "已安装 $BIN。请在控制端添加本机（SSH 或手动模式），并执行部署。"
-       info "如控制端选择了手动模式，把控制端导出的整行命令粘贴到这里执行即可。" ;;
+       info "控制端「添加节点」选择「无需 SSH」后会给出一条接入命令，在本机执行即可。" ;;
     *) exit 0 ;;
   esac
 }
@@ -2081,7 +2951,12 @@ WireGuard-Relay v$VERSION — WireGuard + iptables 多机中转组网
   deploy [节点]     同步配置到全部/指定节点
   surge             输出完整 Surge 配置
   topo              拓扑总览
-  export <节点>     导出手动部署命令
+  export <节点>     导出手动部署命令 / 被控端接入命令
+  test              链路实测 + 故障诊断（控制端）
+  ports             云防火墙放行清单（控制端）
+  check             本机自检（任意节点）
+  join <地址> <密钥> 被控端接入控制端（无需 SSH）
+  sync              被控端立即从控制端同步
   bbr               为全部节点开启 BBR
   update            更新脚本
   uninstall         卸载本机（含控制端数据）
@@ -2102,6 +2977,13 @@ main() {
     _diag)      diag_local ;;
     _import)    import_bundle "${2:-}" ;;
     _uninstall) uninstall_local ;;
+    _agent)     agent_run ;;
+    _srvfw)     srv_fw ;;
+    join)       agent_join "${2:-}" "${3:-}" ;;
+    sync)       need_root; [ -f "$AGENT_ENV" ] || die "本机不是被控端模式"; rm -f "$BASE/run/agent.applied" "$BASE/run/agent.fail"; AGENT_VERBOSE=1 agent_run ;;
+    check)      need_root; check_local ;;
+    test)       ctl_prepare; test_all ;;
+    ports)      ctl_prepare; show_fw_checklist ;;
     version|-v|--version) echo "WireGuard-Relay v$VERSION" ;;
     help|-h|--help) usage ;;
     status)  ctl_prepare; if [ "${2:-}" = --once ]; then dashboard 5 1; else dashboard "${2:-5}"; fi ;;
@@ -2112,15 +2994,17 @@ main() {
     surge)   ctl_prepare; load_all; surge_full ;;
     topo)    ctl_prepare; show_topology ;;
     export)  ctl_prepare; load_all; node_exists "${2:-}" || die "用法: wgr export <节点>"
-             local tmp; tmp=$(mktemp -d); compile_node "$2" "$tmp/b"; manual_command "$tmp/b"; rm -rf "$tmp" ;;
+             if [ "${NV[$2.N_MODE]}" = agent ]; then server_ensure >/dev/null && join_command "$2"
+             else local tmp; tmp=$(mktemp -d); compile_node "$2" "$tmp/b"; manual_command "$tmp/b"; rm -rf "$tmp"; fi ;;
     bbr)     ctl_prepare; load_all; local n
              for n in "${NODES[@]}"; do printf '%s ' "$n:"; node_exec "$n" "$BBR_CMD" </dev/null; done ;;
+    serve)   ctl_prepare; load_all; server_setup ;;
     update)  need_root; do_update ;;
     uninstall) uninstall_local all ;;
     "")
       need_root
       if [ -d "$CTL/nodes" ]; then ctl_prepare; menu_main
-      elif [ -f "$NODE_DIR/node.env" ]; then self_install >/dev/null 2>&1; menu_node_only
+      elif [ -f "$NODE_DIR/node.env" ] || [ -f "$AGENT_ENV" ]; then self_install >/dev/null 2>&1; menu_node_only
       else first_run; fi ;;
     *) usage; exit 1 ;;
   esac

@@ -7,6 +7,8 @@
 - 🛡️ **每台机器单独决定是否部署 WireGuard**：不支持 WireGuard 的 OpenVZ/LXC 机器可以只做 iptables 转发；**没有公网入口的 IX/NAT 机器**会自动用 WireGuard 主动连出去，照样能当中转。
 - 📱 **自动生成 Surge 配置**：落地机可提供 **WireGuard（Surge 原生）** 和/或 **Shadowsocks 2022**，脚本直接输出完整 Surge 配置文件 / 片段、标准 WireGuard 配置与二维码、`ss://` 链接。
 - 📊 **可视化状态面板**：实时查看每台机器在线状态、负载、WireGuard 握手、每一跳延迟、每条链路的累计流量和实时速率、每个客户端的连接状态。
+- 🔌 **无需 SSH 也能集中控制（v1.1）**：被控端只需执行**一次**控制端给出的接入命令，之后控制端的所有修改 30 秒内自动同步，状态实时回传；脚本、配置、shadowsocks-rust 全部由控制端提供，**被控端完全不需要访问 GitHub**。
+- 🩺 **链路实测 + 故障诊断（v1.1）**：从控制端模拟 Surge 真实走完整条链路，失败时自动定位到「哪台机器、哪个端口、哪个方向」没放行。
 - 🔁 **稳定可靠**：规则开机自动恢复；每 2 分钟健康检查，目标为域名（DDNS）时自动更新；规则被其他程序清空会自动补回；配置变更 WireGuard 尽量热更新，不中断现有连接。
 
 ---
@@ -19,11 +21,7 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 ```
 
-> 国内机器访问 GitHub 慢时，可加速前缀：
-> ```bash
-> export WGR_GH_PROXY=https://ghfast.top/
-> bash <(curl -fsSL ${WGR_GH_PROXY}https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
-> ```
+> 机器无法访问 GitHub？见下方 [「无法访问 GitHub 时的部署方式」](#无法访问-github-时的部署方式)。
 
 首次运行选择 **「1) 控制端」**，脚本会进入**新手向导**，3 步完成组网：
 
@@ -40,10 +38,121 @@ bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-R
   4) 部署 / 同步到服务器
   5) Surge 配置 / 客户端导出
   6) 实时状态面板（流量 · 握手 · 延迟）
-  7) 拓扑总览
-  8) 普通端口转发（单机 iptables 转发 / DDNS）
-  9) 工具箱（BBR · 诊断 · 卸载 · 备份 · 更新）
+  7) 链路实测 + 故障诊断（连不上时用这个）
+  8) 云防火墙放行清单（每台机器要开哪些端口）
+  9) 拓扑总览
+  10) 普通端口转发（单机 iptables 转发 / DDNS）
+  11) 工具箱（接入服务 · 无 GitHub 部署 · BBR · 卸载 · 更新）
 ```
+
+---
+
+## 无法访问 GitHub 时的部署方式
+
+**① 控制端（第一台机器）**——以下任选一条能用的：
+
+```bash
+# jsDelivr CDN（国内通常可直接访问）
+bash <(curl -fsSL https://fastly.jsdelivr.net/gh/forbluehourlight/WireGuard-Relay@main/wgr.sh)
+bash <(curl -fsSL https://gcore.jsdelivr.net/gh/forbluehourlight/WireGuard-Relay@main/wgr.sh)
+
+# GitHub 加速镜像
+bash <(curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
+bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
+
+# 都不行：在电脑上下载 wgr.sh，用 SFTP 上传到 /root 后执行
+bash /root/wgr.sh
+```
+
+> 建议把控制端放在能访问 GitHub 的机器上（如香港/海外 VPS），国内机器作为被控端接入即可。
+
+**② 其他机器：被控端接入（推荐）**——生成的命令**只访问控制端**，脚本、配置、shadowsocks-rust 均由控制端提供，被控端不需要访问 GitHub：
+
+```bash
+curl -fsSL http://<控制端IP>:37820/w -o /tmp/wgr.sh && echo "<sha256>  /tmp/wgr.sh" | sha256sum -c --quiet \
+  && install -m 755 /tmp/wgr.sh /usr/local/bin/wgr && /usr/local/bin/wgr join http://<控制端IP>:37820 <接入密钥>
+```
+
+（这条命令由控制端自动生成，复制粘贴即可，见下一节。）
+
+**③ 完全手动节点**：导出的命令会依次尝试 控制端 → GitHub → jsDelivr → 镜像 自动下载脚本；全部失败时，先 SFTP 上传 `wgr.sh` 为 `/usr/local/bin/wgr`（`chmod +x`），再执行导出的短命令 `/usr/local/bin/wgr _import <配置包>`。
+
+**④ 自定义加速前缀**（对脚本和 shadowsocks-rust 下载都生效）：`export WGR_GH_PROXY=https://你的加速域名/` 后再运行 `wgr`。
+
+脚本内置了以上所有回退逻辑，菜单「工具箱 → 机器无法访问 GitHub 时的部署方法」也可随时查看。
+
+---
+
+## 无需 SSH：被控端接入
+
+不想（或不能）把 SSH 密码/密钥交给控制端？在「节点管理 → 添加节点」中选择：
+
+```text
+3) 远程机器，无需 SSH：在该机执行一条接入命令，之后自动同步、可看实时状态（推荐）
+```
+
+```mermaid
+sequenceDiagram
+    participant C as 控制端（如 HK）
+    participant N as 被控端（如国内入口 / IX）
+    Note over C: 首次添加被控端时自动开启接入服务（TCP 37820）
+    C->>C: 为节点生成独立密钥，加密发布配置包
+    N->>C: 执行一次接入命令（下载脚本 + 校验 sha256 + join）
+    loop 每 30 秒
+        N->>C: 拉取加密配置包（有变化才应用）
+        N->>C: 上报加密状态（握手 / 流量 / 延迟 / 应用结果）
+    end
+    Note over C: 修改链路后点「同步」，被控端 30 秒内自动应用，控制端实时看到结果
+```
+
+- 被控端**只需能主动访问控制端的一个 TCP 端口**（默认 `37820`，记得在控制端云防火墙放行），被控端自身不需要开放 SSH，也不需要公网入口。
+- 配置包用每台机器独立的密钥 AES-256 加密 + 完整性校验，即使走 HTTP 也不会泄露私钥。
+- 控制端脚本升级后，被控端会**自动从控制端更新脚本**（sha256 校验），不访问 GitHub。
+- 删除被控端节点时可选择「同时清理」，控制端会下发卸载指令，被控端自动卸载。
+- 已有的「手动」节点可在「编辑节点 → 管理方式」中一键切换为被控端。
+- 被控端本机可运行 `wgr` 打开节点菜单：自检、立即同步（`wgr sync`）、查看状态。
+
+---
+
+## 连不上？链路实测 + 自检 + 放行清单
+
+### 1. 链路实测（控制端菜单 7 / `wgr test`）
+
+控制端会建立一个临时的 WireGuard 客户端（或 TCP 连接），**像 Surge 一样连接入口公网地址**，真实走完整条链路，并测试经落地访问外网：
+
+```text
+▶ HK-IX-WG  [WireGuard]
+     Surge ─► cn ══WG══► ix ══WG══► hk ⇒ 🌐
+     测试方式：模拟 Surge 连接 193.112.x.x:30001
+[✗] WireGuard 连接失败：握手超时
+  可能的原因 / 解决办法：
+   1. cn ⇄ ix 的 WireGuard 隧道没有握手：请在云防火墙确认 cn 放行 UDP 51820（ix 主动连接它）
+```
+
+失败时会自动收集链路上每台机器的状态，指出：哪段隧道没握手、该由哪台机器放行哪个 UDP 端口、入口是否根本没收到流量、内核转发是否被关闭、落地服务是否运行等。
+
+### 2. 云防火墙放行清单（菜单 8 / `wgr ports`）
+
+按实际拓扑**精确计算**每台机器必须放行的入站端口（无公网入口的机器只主动连出，无需放行）：
+
+```text
+  ▸ hk (178.219.x.x)
+     UDP      51820  WireGuard骨干（供 cn ix 连入）
+     TCP      37820  控制端接入服务（被控端拉取配置）
+  ▸ cn (193.112.x.x)
+     UDP      51820  WireGuard骨干（供 hk ix 连入）
+     UDP      30001  链路「HK-IX-WG」入口（Surge 连入）
+  ▸ ix (无公网入口)
+     无需放行任何入站端口
+```
+
+> [!WARNING]
+> 请逐位核对端口号——**`UDP 51820` 写成 `51280`** 是最常见的错误：此时没有公网入口的 IX 机无法连上入口机，整条链路都不通。
+
+### 3. 本机自检（任意节点 `wgr check`）
+
+被控端或手动节点上直接运行，检查：内核转发、iptables 规则、WireGuard 接口与监听端口、与每个相邻节点的握手（并提示该放行哪台机器的哪个端口）、下一跳连通性、落地服务、firewalld、能否访问控制端。
+
 
 ---
 
@@ -87,13 +196,14 @@ Surge ─► cn ══WG══► ix ──直转──► sg ⇒ 🌐
 
 ---
 
-## 节点的三种管理方式
+## 节点的四种管理方式
 
 | 方式 | 说明 |
 |---|---|
 | **本机** | 控制端所在的机器本身（例如入口机），直接本地部署 |
 | **SSH（推荐）** | 控制端通过 SSH 推送脚本与配置。向导会自动帮你生成密钥并 `ssh-copy-id`（只需输入一次密码）。IX/NAT 机通常有 SSH 端口映射，填映射后的地址和端口即可 |
-| **手动** | 控制端无法 SSH 到这台机器时使用。「部署 / 同步 → 导出手动部署命令」会生成一行命令，到该机器以 root 粘贴执行即可 |
+| **被控端（推荐，无需 SSH）** | 在该机执行一次控制端生成的接入命令，之后自动拉取配置、上报状态，详见上文 |
+| **完全手动** | 该机连控制端都访问不了时使用。每次改动后到「部署 / 同步 → 显示部署命令」复制一行命令，到该机器以 root 粘贴执行 |
 
 > 「公网入站地址」与「SSH 地址」是两回事：IX 机可能只能通过 NAT 端口 SSH，但没有可供其他机器连接的公网入口——这时 SSH 照填，公网入站地址填 `0`。
 
@@ -187,7 +297,12 @@ wgr status          实时状态面板（wgr status --once 只输出一次）
 wgr deploy [节点]   同步配置到全部 / 指定节点
 wgr surge           输出完整 Surge 配置
 wgr topo            拓扑总览
-wgr export <节点>   导出手动部署命令
+wgr export <节点>   导出手动部署命令 / 被控端接入命令
+wgr test            链路实测 + 故障诊断（控制端）
+wgr ports           云防火墙放行清单（控制端）
+wgr check           本机自检（任意节点）
+wgr join <地址> <密钥>  被控端接入控制端（无需 SSH）
+wgr sync            被控端立即从控制端同步
 wgr bbr             为全部节点开启 BBR
 wgr update          更新脚本
 wgr uninstall       卸载本机（含控制端数据）
@@ -200,8 +315,9 @@ wgr uninstall       卸载本机（含控制端数据）
 - **系统**：使用 systemd 的 Linux（Debian 10+ / Ubuntu 18.04+ / CentOS 8+ / Rocky / Alma / Fedora / Arch），root 权限，bash ≥ 4。
 - **WireGuard**：内核 ≥ 5.6 自带；老内核或 OpenVZ/LXC 会尝试使用 `wireguard-go`，仍不行时请把该节点设为「不部署 WireGuard」并使用 iptables 直转。
 - **IPv4**：转发与隧道目前基于 IPv4；公网入站地址请填 IPv4 或解析到 IPv4 的域名。
-- **云安全组**：部署结束时脚本会列出每台机器需要放行的入站端口（WireGuard UDP、链路端口、SS 端口），请在云厂商控制台放行。
-- **防火墙**：脚本把规则插入在 ufw/iptables 规则之前，一般无需额外放行；若启用了 firewalld 且出现不通，可 `systemctl disable --now firewalld`。
+- **云安全组**：部署结束时脚本会按拓扑列出每台机器需要放行的入站端口，菜单 8 / `wgr ports` 可随时查看，请在云厂商控制台逐个核对放行。
+- **系统防火墙**：规则插入在 ufw/iptables 规则之前；检测到 firewalld 时会自动放行所需端口、信任 WireGuard 接口并开启转发。
+- **内核转发**：每次应用规则和每 2 分钟健康检查都会确保 `ip_forward=1`，避免被云镜像自带的 `ip_forward=0` 在重启后覆盖。
 - **跨境公网**：如果某一跳跨境走的是普通公网，裸 UDP 的 WireGuard 可能被 QoS，此时推荐落地使用 **Shadowsocks 2022**。
 - **安全**：所有私钥由控制端生成并保存在 `/etc/wgrelay/ctl`（权限 600），请妥善保管；「工具箱 → 备份」可导出用于迁移控制端。
 
@@ -216,6 +332,8 @@ wgr uninstall       卸载本机（含控制端数据）
 | `/etc/wireguard/wgc0.conf` | 落地机客户端 WireGuard |
 | `wgrelay.service` / `wgrelay-check.timer` | iptables 规则开机恢复 / 每 2 分钟健康检查 |
 | `wgr-ss.service` | Shadowsocks 2022 落地（shadowsocks-rust） |
+| `wgrelay-server.service` | 控制端接入服务（被控端拉取配置、上报状态） |
+| `wgrelay-agent.timer` / `/etc/wgrelay/agent.env` | 被控端：每 30 秒同步一次 / 接入信息 |
 
 iptables 规则全部位于独立的自定义链 `WGR_PRE / WGR_POST / WGR_FWD / WGR_IN / WGR_MSS` 中，不影响你已有的规则，卸载时完整清除。
 
