@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.2.0"
+VERSION="1.2.1"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/
@@ -164,24 +164,61 @@ pkg_name() {
   esac
 }
 APT_UPDATED=0
+USE_PKG_PROXY=""
+pkg_pick_proxy() { # 无公网的 IX 机器自动检测并启用控制端经 SSH 提供的临时代理
+  [ -n "$USE_PKG_PROXY" ] && return 0
+  [ -n "${WGR_APT_PROXY:-}" ] || { USE_PKG_PROXY=no; return 0; }
+  local ph=${WGR_APT_PROXY#http://}; local h=${ph%:*} p=${ph#*:}
+  if ! timeout 2 bash -c "exec 3<>/dev/tcp/$h/$p" 2>/dev/null; then USE_PKG_PROXY=no; return 0; fi
+  # 快速检测能否直连公网软件源（2秒），直连不通则立刻走控制端临时代理，避免 apt 卡死
+  if timeout 3 bash -c 'exec 3<>/dev/tcp/deb.debian.org/80 || exec 3<>/dev/tcp/archive.ubuntu.com/80 || exec 3<>/dev/tcp/mirrors.tencentyun.com/80' 2>/dev/null; then
+    USE_PKG_PROXY=no
+  else
+    USE_PKG_PROXY=yes
+    export http_proxy="$WGR_APT_PROXY" https_proxy="$WGR_APT_PROXY" HTTP_PROXY="$WGR_APT_PROXY" HTTPS_PROXY="$WGR_APT_PROXY"
+    info "检测到本机无法直连公网软件源，自动通过控制端临时代理安装依赖..."
+  fi
+}
+
 pkg_install() {
   detect_pm
   local p list=()
   for p in "$@"; do list+=("$(pkg_name "$p")"); done
   [ ${#list[@]} -eq 0 ] && return 0
+  pkg_pick_proxy
   info "安装依赖: ${list[*]}"
+  local rc=0
   case $PM in
     apt)
       export DEBIAN_FRONTEND=noninteractive
-      if [ $APT_UPDATED = 0 ]; then apt-get update -qq >/dev/null 2>&1; APT_UPDATED=1; fi
-      apt-get install -y -qq --no-install-recommends "${list[@]}" >/dev/null 2>&1 || apt-get install -y --no-install-recommends "${list[@]}" ;;
-    dnf) dnf install -y -q "${list[@]}" >/dev/null 2>&1 || { dnf install -y -q epel-release >/dev/null 2>&1; dnf install -y "${list[@]}"; } ;;
-    yum) yum install -y -q "${list[@]}" >/dev/null 2>&1 || { yum install -y -q epel-release >/dev/null 2>&1; yum install -y "${list[@]}"; } ;;
-    pacman) pacman -Sy --noconfirm --needed "${list[@]}" ;;
-    zypper) zypper -n install "${list[@]}" ;;
-    apk) apk add --no-cache "${list[@]}" ;;
+      local aopts=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=30)
+      [ "$USE_PKG_PROXY" = yes ] && aopts+=(-o "Acquire::http::Proxy=$WGR_APT_PROXY" -o "Acquire::https::Proxy=$WGR_APT_PROXY")
+      if [ $APT_UPDATED = 0 ]; then
+        if ! timeout 60 apt-get "${aopts[@]}" update -qq >/dev/null 2>&1; then
+          # 直连更新失败但有临时代理时，自动改走代理再试一次
+          if [ "$USE_PKG_PROXY" = no ] && [ -n "${WGR_APT_PROXY:-}" ]; then
+            USE_PKG_PROXY=yes
+            export http_proxy="$WGR_APT_PROXY" https_proxy="$WGR_APT_PROXY"
+            aopts+=(-o "Acquire::http::Proxy=$WGR_APT_PROXY" -o "Acquire::https::Proxy=$WGR_APT_PROXY")
+            info "直连软件源超时，自动切换控制端临时代理重试..."
+            timeout 90 apt-get "${aopts[@]}" update -qq >/dev/null 2>&1
+          fi
+        fi
+        APT_UPDATED=1
+      fi
+      timeout 180 apt-get "${aopts[@]}" install -y -qq --no-install-recommends "${list[@]}" >/dev/null 2>&1 \
+        || timeout 180 apt-get "${aopts[@]}" install -y --no-install-recommends "${list[@]}" || rc=1 ;;
+    dnf) timeout 180 dnf install -y -q "${list[@]}" >/dev/null 2>&1 || { timeout 120 dnf install -y -q epel-release >/dev/null 2>&1; timeout 180 dnf install -y "${list[@]}"; } || rc=1 ;;
+    yum) timeout 180 yum install -y -q "${list[@]}" >/dev/null 2>&1 || { timeout 120 yum install -y -q epel-release >/dev/null 2>&1; timeout 180 yum install -y "${list[@]}"; } || rc=1 ;;
+    pacman) timeout 180 pacman -Sy --noconfirm --needed "${list[@]}" || rc=1 ;;
+    zypper) timeout 180 zypper -n install "${list[@]}" || rc=1 ;;
+    apk) timeout 180 apk add --no-cache "${list[@]}" || rc=1 ;;
     *) warn "未识别的包管理器，请手动安装: ${list[*]}"; return 1 ;;
   esac
+  if [ $rc != 0 ]; then
+    warn "依赖安装失败或超时（本机可能无法直连软件源）。提示：若本机仅做 IX/SD-WAN 直转，可关闭链路上的 WireGuard 以跳过 wireguard-tools 安装。"
+  fi
+  return $rc
 }
 need_cmds() { # need_cmds 命令:包名 ...
   local x miss=()
@@ -983,6 +1020,10 @@ peer_endpoint() { # peer_endpoint 本端 对端 -> 对端供本端拨号的 IP:P
   elif [ "${NV[$p.N_RELAY_VIA]}" = "$x" ] || [ "${NV[$p.N_SSH_JUMP]}" = "$x" ]; then
     if [ -n "${NV[$p.N_LAN]}" ]; then echo "${NV[$p.N_LAN]}:$port"; return; fi
     if [ -n "${NV[$p.N_PUB]}" ]; then echo "${NV[$p.N_PUB]}:$port"; return; fi
+  elif [ "${NV[$p.N_MODE]}" = local ] && [ "${NV[$x.N_MODE]}" = ssh ] && [ -z "${NV[$x.N_SSH_JUMP]}" ] && [ -z "${NV[$x.N_PUB]}" ] && [ -n "${NV[$p.N_LAN]}" ]; then
+    echo "${NV[$p.N_LAN]}:$port"; return
+  elif [ "${NV[$x.N_MODE]}" = local ] && [ "${NV[$p.N_MODE]}" = ssh ] && [ -z "${NV[$p.N_SSH_JUMP]}" ] && [ -z "${NV[$p.N_PUB]}" ] && [ -n "${NV[$p.N_SSH_HOST]}" ]; then
+    echo "${NV[$p.N_SSH_HOST]}:$port"; return
   elif [ -n "${NV[$p.N_PUB]}" ]; then
     echo "${NV[$p.N_PUB]}:$port"; return
   fi
@@ -1283,6 +1324,85 @@ show_manual() { # show_manual 节点 配置包目录
   info "更推荐把 $1 改为「被控端接入（经前置机中转）」模式：只需执行一次，以后自动同步、实时看状态。"
 }
 
+start_local_proxy() { # 在 127.0.0.1 临时启动 HTTP/CONNECT 代理供无外网的 SSH 节点安装依赖，设置 _PROXY_PID / _PROXY_PORT
+  _PROXY_PID=""; _PROXY_PORT=""
+  has python3 || return 1
+  local pf; pf=$(mktemp)
+  python3 - "$pf" <<'PY' >/dev/null 2>&1 &
+import os, select, socket, socketserver, sys, urllib.parse
+pf = sys.argv[1]
+def relay(a, b):
+    s = [a, b]
+    while True:
+        r, _, _ = select.select(s, [], [], 60)
+        if not r: break
+        for x in r:
+            try: d = x.recv(16384)
+            except OSError: d = b''
+            if not d: return
+            (b if x is a else a).sendall(d)
+class H(socketserver.BaseRequestHandler):
+    def handle(self):
+        c = self.request; c.settimeout(20); buf = b''
+        while b'\r\n\r\n' not in buf and len(buf) < 65536:
+            d = c.recv(4096)
+            if not d: return
+            buf += d
+        head, rest = buf.split(b'\r\n\r\n', 1)
+        lines = head.decode('latin1').split('\r\n')
+        parts = lines[0].split(' ')
+        if len(parts) < 3: return
+        method, target, ver = parts[0], parts[1], parts[2]
+        if method == 'CONNECT':
+            host, _, port = target.rpartition(':'); port = int(port or 443)
+            try: s = socket.create_connection((host, port), 15)
+            except OSError: c.sendall(b'HTTP/1.1 502 Bad Gateway\r\n\r\n'); return
+            c.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+            if rest: s.sendall(rest)
+            try: relay(c, s)
+            finally: s.close()
+        else:
+            u = urllib.parse.urlsplit(target)
+            host = u.hostname; port = u.port or 80
+            if not host: return
+            path = (u.path or '/') + (('?' + u.query) if u.query else '')
+            hdrs = [f'{method} {path} {ver}']
+            for l in lines[1:]:
+                if not l.lower().startswith(('proxy-connection:', 'connection:')): hdrs.append(l)
+            hdrs.append('Connection: close')
+            try: s = socket.create_connection((host, port), 15)
+            except OSError: c.sendall(b'HTTP/1.1 502 Bad Gateway\r\n\r\n'); return
+            s.sendall(('\r\n'.join(hdrs) + '\r\n\r\n').encode('latin1') + rest)
+            try: relay(c, s)
+            finally: s.close()
+class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True; allow_reuse_address = True
+srv = S(('127.0.0.1', 0), H)
+with open(pf, 'w') as fh: fh.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+  _PROXY_PID=$!
+  local i; for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$pf" ] && break; sleep 0.1; done
+  _PROXY_PORT=$(cat "$pf" 2>/dev/null); rm -f "$pf"
+  [ -n "$_PROXY_PORT" ] || { kill "$_PROXY_PID" 2>/dev/null; _PROXY_PID=""; return 1; }
+}
+stop_local_proxy() { [ -n "${_PROXY_PID:-}" ] && kill "$_PROXY_PID" 2>/dev/null; _PROXY_PID=""; _PROXY_PORT=""; }
+
+rsh_apply_with_proxy() { # 在远程节点执行 _apply，同时经 SSH 反向隧道提供临时代理（仅 127.0.0.1，部署完即销毁）
+  local n=$1 h=${NV[$1.N_SSH_HOST]} p=${NV[$1.N_SSH_PORT]:-22} u=${NV[$1.N_SSH_USER]:-root}
+  if ! start_local_proxy; then rsh "$n" "$BIN _apply" </dev/null; return; fi
+  local cmd="WGR_APT_PROXY=http://127.0.0.1:37829 $BIN _apply"
+  [ "$u" != root ] && cmd="sudo -n env WGR_APT_PROXY=http://127.0.0.1:37829 $BIN _apply"
+  local pc jopt=(); pc=$(ssh_proxy_cmd "$n"); [ -n "$pc" ] && jopt=(-o "ProxyCommand=$pc")
+  local rc=0
+  ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 \
+      -o ServerAliveCountMax=3 -o LogLevel=ERROR -o ControlMaster=no -o ControlPath=none \
+      -o ExitOnForwardFailure=no -R "127.0.0.1:37829:127.0.0.1:$_PROXY_PORT" "${jopt[@]}" \
+      -p "$p" "$u@$h" "$cmd" </dev/null || rc=$?
+  stop_local_proxy
+  return $rc
+}
+
 deploy_node() { # deploy_node 节点
   local n=$1 tmp rc=0
   [ -f "$BIN" ] || self_install || { err "本机缺少 $BIN，无法推送脚本"; return 1; }
@@ -1304,7 +1424,7 @@ deploy_node() { # deploy_node 节点
       info "推送脚本与配置..."
       if rsh "$n" "mkdir -p /usr/local/bin && cat > $BIN.new && chmod 755 $BIN.new && mv -f $BIN.new $BIN" < "$BIN" \
          && tar -C "$tmp/b" -czf - . | rsh "$n" "rm -rf $NODE_DIR.new && mkdir -p $NODE_DIR.new && tar -xzf - -C $NODE_DIR.new && rm -rf $NODE_DIR && mv $NODE_DIR.new $NODE_DIR && chmod 700 $NODE_DIR"; then
-        rsh "$n" "$BIN _apply" </dev/null || rc=1
+        rsh_apply_with_proxy "$n" || rc=1
       else
         err "推送到 $n 失败"; rc=1
       fi
