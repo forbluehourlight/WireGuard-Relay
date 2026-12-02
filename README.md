@@ -5,7 +5,7 @@
 - 🧩 **多台机器一处管理**：在任意一台 VPS（通常是入口机）运行脚本作为「控制端」，其余机器通过 SSH **一键推送部署**；连不上 SSH 的机器也能**导出一行命令手动粘贴**。
 - 🔀 **自由组合连接通路**：按顺序输入节点 ID（如 `1 2 3`）即可生成链路，**每一跳单独选择** WireGuard 隧道或 iptables 直转。
 - 🛡️ **每台机器单独决定是否部署 WireGuard**：不支持 WireGuard 的 OpenVZ/LXC 机器可以只做 iptables 转发；**没有公网入口的 IX/NAT 机器**会自动用 WireGuard 主动连出去，照样能当中转。
-- 📱 **自动生成 Surge 配置**：落地机可提供 **WireGuard（Surge 原生）** 和/或 **Shadowsocks 2022**，脚本直接输出完整 Surge 配置文件 / 片段、标准 WireGuard 配置与二维码、`ss://` 链接。
+- 📱 **自动生成 Surge 配置与分享链接**：落地机可提供 **WireGuard（Surge 原生）** 和/或 **Shadowsocks 2022**，脚本直接输出 `wireguard://` 与 `ss://` 分享链接（含二维码与 Base64 订阅）、Surge 节点片段、完整 Surge 配置文件以及标准 WireGuard `.conf` 配置。
 - 📊 **可视化状态面板**：实时查看每台机器在线状态、负载、WireGuard 握手、每一跳延迟、每条链路的累计流量和实时速率、每个客户端的连接状态。
 - 🔌 **无需 SSH 也能集中控制（v1.1 / v1.2）**：被控端只需执行**一次**控制端给出的接入命令，之后控制端的所有修改 30 秒内自动同步，状态实时回传；脚本、配置、shadowsocks-rust 全部由控制端提供，**被控端完全不需要访问 GitHub**。
 - 🌉 **专为无公网 IP 的 IX 机器深度优化（v1.2）**：即使 IX 机只能从前置机（如腾讯云 BGP）SSH 登录、且连控制端也无法直连，也支持**经前置机内网中转接入控制端**、**SSH 跳板机（ProxyJump）**、**前置机一键离线 SSH 推送**以及 **IX 内网直转 / 内网 WireGuard**。
@@ -248,14 +248,24 @@ Surge ─► cn ══WG══► ix ──直转──► sg ⇒ 🌐
 
 ---
 
-## Surge 使用
+## Surge 使用与客户端导出
 
-部署完成后，在「5) Surge 配置」可以：
+部署完成后，在「5) Surge 配置 / 客户端导出」可以按需导出：
 
-1. **显示完整 Surge 配置文件**（`/etc/wgrelay/ctl/output/surge.conf`），新建配置直接粘贴即可用；
-2. **只显示某条链路的片段**，粘贴到你现有配置的 `[Proxy]` 与文件末尾。
+1. **分享链接（全部链路）**：一次性导出全部有效链路的 `wireguard://` 与 `ss://` 分享链接（同时保存到 `/etc/wgrelay/ctl/output/uris.txt`），可直接复制导入 Surge / Sub-Store / Shadowrocket / Loon 或订阅转换工具；
+2. **分享链接 + 二维码（指定链路）**：输出指定链路（及客户端）的 `wireguard://` 或 `ss://` 链接与终端二维码，方便手机扫码导入；
+3. **Surge 节点片段**（`/etc/wgrelay/ctl/output/surge-nodes.conf`）：导出全部或单条链路的 `[Proxy]` 与 `[WireGuard ...]` 段，直接粘贴到现有 Surge 配置中；
+4. **完整 Surge 配置文件**（`/etc/wgrelay/ctl/output/surge.conf`）：新建配置直接粘贴即可用；
+5. **标准 WireGuard 配置 + 二维码**（`/etc/wgrelay/ctl/output/<链路>-<客户端>.conf`）：供官方 WireGuard 客户端导入；
+6. **Base64 订阅内容**（`/etc/wgrelay/ctl/output/sub.txt`）：对全部 `wireguard://` / `ss://` 链接做 Base64 编码，方便订阅管理工具直接导入。
 
-WireGuard 落地生成的片段示例：
+`wireguard://` 分享链接示例：
+
+```text
+wireguard://<URL编码私钥>@<入口IP>:30001?publickey=<URL编码公钥>&presharedkey=<URL编码预共享密钥>&address=10.77.3.2%2F32&dns=1.1.1.1%2C8.8.8.8&mtu=1280&keepalive=25#JP-IX-WG
+```
+
+WireGuard 落地生成的 Surge 片段示例：
 
 ```ini
 [Proxy]
@@ -334,7 +344,8 @@ Shadowsocks 2022 落地生成的片段示例：
 wgr                 打开交互菜单
 wgr status          实时状态面板（wgr status --once 只输出一次）
 wgr deploy [节点]   同步配置到全部 / 指定节点
-wgr surge           输出完整 Surge 配置
+wgr surge [--nodes|<链路>]  输出完整 Surge 配置 / 节点片段
+wgr uri [<链路>|--b64]      输出 wireguard:// · ss:// 分享链接（--b64 输出 Base64）
 wgr topo            拓扑总览
 wgr export <节点>   导出手动部署命令 / 被控端接入命令
 wgr test            链路实测 + 故障诊断（控制端）
@@ -365,7 +376,7 @@ wgr uninstall       卸载本机（含控制端数据）
 | 路径 | 说明 |
 |---|---|
 | `/usr/local/bin/wgr` | 脚本本体 |
-| `/etc/wgrelay/ctl/` | 控制端拓扑：节点、链路、客户端、密钥、生成的 Surge 配置（`output/`） |
+| `/etc/wgrelay/ctl/` | 控制端拓扑：节点、链路、客户端、密钥、导出文件（`output/surge.conf`、`surge-nodes.conf`、`uris.txt`、`sub.txt` 等） |
 | `/etc/wgrelay/node/` | 节点端：控制端下发的配置包 |
 | `/etc/wireguard/wgr0.conf` | 机器间 WireGuard 骨干隧道 |
 | `/etc/wireguard/wgc0.conf` | 落地机客户端 WireGuard |

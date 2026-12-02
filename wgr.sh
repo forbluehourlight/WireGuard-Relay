@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.2.2"
+VERSION="1.2.3"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/
@@ -2091,8 +2091,21 @@ chain_port() {
   local c=$1 ns; read -ra ns <<<"${CV[$c.C_NODES]}"
   if [ ${#ns[@]} -eq 1 ]; then svc_port "${ns[0]}" "${CV[$c.C_SVC]}"; else echo "${CV[$c.C_PORT]}"; fi
 }
+uri_enc() { # RFC 3986 percent-encoding（兼容 ASCII 与 UTF-8 中文/emoji）
+  local LC_ALL=C
+  local s=$1 i c h out=""
+  for ((i = 0; i < ${#s}; i++)); do
+    c=${s:i:1}
+    case $c in
+      [A-Za-z0-9.~_-]) out+=$c ;;
+      *) printf -v h '%02X' "'$c"; out+="%${h: -2}" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
 proxy_name() { # proxy_name 链路 [客户端]
-  local c=$1 k=${2:-} l=${CV[$1.C_LABEL]:-$1} n
+  local c=$1 k=${2:-} l=${CV[$1.C_LABEL]:-$1}
   l=${l//,/ }; l=${l//=/ }
   # 第一个客户端（surge）沿用链路名，后加的客户端追加后缀，已有 Surge 配置不受影响
   [ -n "$k" ] && [ "$k" != surge ] && l="$l-$k"
@@ -2109,18 +2122,19 @@ surge_proxies() { # [Proxy] 行
   fi
 }
 surge_sections() { # [WireGuard xxx] 段
-  local c=$1 exit k
+  local c=$1 exit k psk
   [ "${CV[$c.C_SVC]}" = wg ] || return 0
   exit=$(last_of "${CV[$c.C_NODES]}")
   for k in $(client_list "$c"); do
     client_load "$c" "$k"
+    psk=""; [ -n "$K_PSK" ] && psk=", preshared-key = $K_PSK"
     cat <<EOF
 [WireGuard wgr-$c-$k]
 private-key = $K_PRIV
 self-ip = $K_IP
 dns-server = ${CV[$c.C_DNS]:-1.1.1.1, 8.8.8.8}
 mtu = ${CV[$c.C_MTU]:-1280}
-peer = (public-key = ${NV[$exit.N_EXIT_WG_PUB]}, allowed-ips = "0.0.0.0/0", endpoint = $(chain_host "$c"):$(chain_port "$c"), keepalive = 25, preshared-key = $K_PSK)
+peer = (public-key = ${NV[$exit.N_EXIT_WG_PUB]}, allowed-ips = "0.0.0.0/0", endpoint = $(chain_host "$c"):$(chain_port "$c"), keepalive = 25${psk})
 
 EOF
   done
@@ -2129,6 +2143,22 @@ surge_snippet() { # 单条链路
   local c=$1
   echo "[Proxy]"; surge_proxies "$c"; echo
   surge_sections "$c"
+}
+surge_snippets_all() { # 全部有效链路的 Surge 节点片段（[Proxy] + [WireGuard ...]）
+  local c has_wg=0
+  echo "[Proxy]"
+  for c in "${CHAINS[@]}"; do
+    [ -n "${CHAIN_ERR[$c]}" ] && continue
+    surge_proxies "$c"
+    [ "${CV[$c.C_SVC]}" = wg ] && has_wg=1
+  done
+  if [ $has_wg = 1 ]; then
+    echo
+    for c in "${CHAINS[@]}"; do
+      [ -n "${CHAIN_ERR[$c]}" ] && continue
+      surge_sections "$c"
+    done
+  fi
 }
 surge_full() {
   local c names=() line
@@ -2179,21 +2209,76 @@ MTU = ${CV[$c.C_MTU]:-1280}
 
 [Peer]
 PublicKey = ${NV[$exit.N_EXIT_WG_PUB]}
-PresharedKey = $K_PSK
+EOF
+  [ -n "$K_PSK" ] && echo "PresharedKey = $K_PSK"
+  cat <<EOF
 AllowedIPs = 0.0.0.0/0
 Endpoint = $(chain_host "$c"):$(chain_port "$c")
 PersistentKeepalive = 25
 EOF
 }
-ss_uri() {
-  local c=$1 exit pw; exit=$(last_of "${CV[$c.C_NODES]}")
-  pw=$(printf '%s' "${NV[$exit.N_SS_KEY]}" | sed 's/+/%2B/g; s#/#%2F#g; s/=/%3D/g')
-  echo "ss://${NV[$exit.N_SS_METHOD]}:${pw}@$(chain_host "$c"):$(chain_port "$c")#$(proxy_name "$c" | sed 's/ /%20/g')"
+wg_uri() { # wg_uri 链路 客户端 -> wireguard:// 分享链接（兼容 Surge / Sub-Store / Shadowrocket 等导入）
+  local c=$1 k=$2 exit raw_dns _d=() dns mtu q
+  exit=$(last_of "${CV[$c.C_NODES]}")
+  client_load "$c" "$k"
+  raw_dns=${CV[$c.C_DNS]:-1.1.1.1, 8.8.8.8}
+  read -ra _d <<<"${raw_dns//,/ }"
+  dns=$(IFS=,; echo "${_d[*]}")
+  mtu=${CV[$c.C_MTU]:-1280}
+  q="publickey=$(uri_enc "${NV[$exit.N_EXIT_WG_PUB]}")"
+  [ -n "$K_PSK" ] && q+="&presharedkey=$(uri_enc "$K_PSK")"
+  q+="&address=$(uri_enc "$K_IP/32")"
+  [ -n "$dns" ] && q+="&dns=$(uri_enc "$dns")"
+  [ -n "$mtu" ] && q+="&mtu=$mtu"
+  q+="&keepalive=25"
+  printf 'wireguard://%s@%s:%s?%s#%s\n' \
+    "$(uri_enc "$K_PRIV")" "$(chain_host "$c")" "$(chain_port "$c")" "$q" "$(uri_enc "$(proxy_name "$c" "$k")")"
+}
+ss_uri() { # ss_uri 链路 -> ss:// 分享链接（SIP022）
+  local c=$1 exit; exit=$(last_of "${CV[$c.C_NODES]}")
+  printf 'ss://%s:%s@%s:%s#%s\n' \
+    "${NV[$exit.N_SS_METHOD]}" "$(uri_enc "${NV[$exit.N_SS_KEY]}")" \
+    "$(chain_host "$c")" "$(chain_port "$c")" "$(uri_enc "$(proxy_name "$c")")"
+}
+chain_uris() { # chain_uris 链路 -> 输出该链路全部客户端的分享链接（wireguard:// 或 ss://）
+  local c=$1 k
+  if [ "${CV[$c.C_SVC]}" = wg ]; then
+    for k in $(client_list "$c"); do wg_uri "$c" "$k"; done
+  else
+    ss_uri "$c"
+  fi
+}
+all_uris() { # 输出全部有效链路的分享链接（每行一条）
+  local c
+  for c in "${CHAINS[@]}"; do
+    [ -n "${CHAIN_ERR[$c]}" ] && continue
+    chain_uris "$c"
+  done
+}
+all_uris_b64() { # 输出全部有效链路分享链接的 Base64 订阅内容
+  local u; u=$(all_uris)
+  [ -n "$u" ] || return 0
+  printf '%s\n' "$u" | base64 | tr -d '\n'
+  printf '\n'
+}
+print_qr() { # print_qr 内容 —— 终端打印二维码
+  if has qrencode || pkg_install qrencode >/dev/null 2>&1; then
+    printf '%s' "$1" | qrencode -t ansiutf8
+  else
+    warn "未安装 qrencode，跳过二维码显示（可直接复制上方内容）"
+  fi
 }
 
 write_outputs() {
   mkdir -p "$CTL/output"; chmod 700 "$CTL/output"
+  rm -f "$CTL/output"/*.conf "$CTL/output/uris.txt" "$CTL/output/sub.txt"
   surge_full > "$CTL/output/surge.conf"
+  surge_snippets_all > "$CTL/output/surge-nodes.conf"
+  all_uris > "$CTL/output/uris.txt"
+  if [ -s "$CTL/output/uris.txt" ]; then
+    base64 < "$CTL/output/uris.txt" | tr -d '\n' > "$CTL/output/sub.txt"
+    printf '\n' >> "$CTL/output/sub.txt"
+  fi
   local c k
   for c in "${CHAINS[@]}"; do
     [ -n "${CHAIN_ERR[$c]}" ] && continue
@@ -2699,7 +2784,8 @@ chain_edit() {
     4) ask a "MTU" "$C_MTU"; [[ $a =~ ^[0-9]+$ ]] && C_MTU=$a ;;
     *) return ;;
   esac
-  chain_save; ok "已保存（仅影响客户端配置，无需重新部署）"
+  chain_save; load_all; write_outputs
+  ok "已保存并更新导出文件（仅影响客户端配置，无需重新部署）"
 }
 
 chain_client_add() {
@@ -2848,30 +2934,134 @@ menu_deploy() {
   done
 }
 
+show_all_uris_view() { # 交互展示全部链路的 wireguard:// 与 ss:// 分享链接
+  write_outputs
+  local c k idx=0 skipped=()
+  for c in "${CHAINS[@]}"; do
+    if [ -n "${CHAIN_ERR[$c]}" ]; then skipped+=("$c"); continue; fi
+    if [ "${CV[$c.C_SVC]}" = wg ]; then
+      for k in $(client_list "$c"); do
+        idx=$((idx + 1))
+        printf '  %s %s  %s[WireGuard · 客户端 %s]%s\n' "${DIM}$idx.${RST}" "${BLD}$(proxy_name "$c" "$k")${RST}" "$MAG" "$k" "$RST"
+      done
+    else
+      idx=$((idx + 1))
+      printf '  %s %s  %s[SS2022]%s\n' "${DIM}$idx.${RST}" "${BLD}$(proxy_name "$c")${RST}" "$MAG" "$RST"
+    fi
+  done
+  [ ${#skipped[@]} -gt 0 ] && warn "已跳过无效链路：${skipped[*]}"
+  if [ $idx -eq 0 ]; then warn "还没有有效链路"; return 1; fi
+  echo; hr
+  cat "$CTL/output/uris.txt"
+  hr
+  ok "共 $idx 条分享链接，已保存到 $CTL/output/uris.txt"
+  info "可直接复制上方链接导入 Surge / Sub-Store / Shadowrocket / Loon 等（命令行：wgr uri）"
+}
+
+show_chain_uri_qr() { # 指定链路的分享链接 + 二维码
+  chain_pick "选择链路" || return
+  if [ -n "${CHAIN_ERR[$PICKED]}" ]; then err "链路 $PICKED 无效：${CHAIN_ERR[$PICKED]}"; return 1; fi
+  local u
+  if [ "${CV[$PICKED.C_SVC]}" = wg ]; then
+    local ks=() k sel=()
+    while IFS= read -r k; do [ -n "$k" ] && ks+=("$k"); done < <(client_list "$PICKED")
+    if [ ${#ks[@]} -eq 0 ]; then warn "该链路还没有 WireGuard 客户端"; return 1; fi
+    if [ ${#ks[@]} -gt 1 ]; then
+      local i=1 a
+      echo; echo "  现有客户端："
+      for k in "${ks[@]}"; do printf '   %s) %s (%s)\n' "$i" "$k" "$(proxy_name "$PICKED" "$k")"; i=$((i + 1)); done
+      ask a "选择客户端（输入序号，直接回车显示全部）" "全部"
+      case $a in
+        ""|全部|all|0) sel=("${ks[@]}") ;;
+        *) if [[ $a =~ ^[0-9]+$ ]] && [ "$a" -ge 1 ] && [ "$a" -le ${#ks[@]} ]; then
+             sel=("${ks[$((a - 1))]}")
+           else
+             err "无效的序号"; return 1
+           fi ;;
+      esac
+    else
+      sel=("${ks[@]}")
+    fi
+    for k in "${sel[@]}"; do
+      u=$(wg_uri "$PICKED" "$k")
+      echo; echo "${BLD}# $(proxy_name "$PICKED" "$k")${RST} ${DIM}(WireGuard · 客户端 $k)${RST}"
+      printf '%s\n' "$u"
+      echo
+      print_qr "$u"
+    done
+  else
+    u=$(ss_uri "$PICKED")
+    echo; echo "${BLD}# $(proxy_name "$PICKED")${RST} ${DIM}(SS2022)${RST}"
+    printf '%s\n' "$u"
+    echo
+    print_qr "$u"
+  fi
+}
+
 menu_surge() {
   while :; do
     load_all; cls; title "Surge 配置 / 客户端导出"; echo; print_chains; echo
-    echo "  1) 显示完整 Surge 配置文件（可直接导入）"
-    echo "  2) 显示某条链路的配置片段"
-    echo "  3) 导出标准 WireGuard 配置 + 二维码（其他客户端用）"
-    echo "  4) 显示 SS2022 分享链接 ss://"
+    echo "  1) 分享链接（全部链路：wireguard:// · ss://，可直接导入 / 转换）"
+    echo "  2) 分享链接 + 二维码（指定链路：wireguard:// / ss://）"
+    echo "  3) Surge 节点片段（[Proxy] + [WireGuard ...]，粘贴到现有配置）"
+    echo "  4) 完整 Surge 配置文件（新建配置直接导入）"
+    echo "  5) 标准 WireGuard 配置 + 二维码（.conf，官方 WireGuard 客户端用）"
+    echo "  6) Base64 订阅内容（全部链接 Base64，供 Sub-Store 等导入）"
     echo "  0) 返回"
     local m; ask m "请选择" 1
     case $m in
-      1) write_outputs; cls; cat "$CTL/output/surge.conf"; hr
-         ok "已保存到 $CTL/output/surge.conf"
-         info "导入方法：复制上方内容 → Surge「配置」→「新建空配置」/ 编辑文本 → 粘贴保存；或只复制 [Proxy] 与 [WireGuard ...] 段到你现有的配置中"
+      1) echo; show_all_uris_view; pause ;;
+      2) show_chain_uri_qr; pause ;;
+      3) write_outputs
+         if [ ${#CHAINS[@]} -eq 0 ]; then warn "还没有链路"
+         elif [ ${#CHAINS[@]} -eq 1 ]; then
+           if [ -n "${CHAIN_ERR[${CHAINS[0]}]}" ]; then err "链路 ${CHAINS[0]} 无效：${CHAIN_ERR[${CHAINS[0]}]}"
+           else echo; surge_snippet "${CHAINS[0]}"; hr; ok "已保存到 $CTL/output/surge-nodes.conf"; fi
+         else
+           echo; print_chains; echo
+           local a; ask a "选择链路（输入序号，直接回车显示全部）" "全部"
+           case $a in
+             ""|全部|all|0)
+               if [ -s "$CTL/output/uris.txt" ]; then echo; surge_snippets_all; hr; ok "已保存到 $CTL/output/surge-nodes.conf"
+               else warn "还没有有效链路"; fi ;;
+             *)
+               if [[ $a =~ ^[0-9]+$ ]] && [ "$a" -ge 1 ] && [ "$a" -le ${#CHAINS[@]} ]; then
+                 local pc=${CHAINS[$((a - 1))]}
+                 if [ -n "${CHAIN_ERR[$pc]}" ]; then err "链路 $pc 无效：${CHAIN_ERR[$pc]}"
+                 else echo; surge_snippet "$pc"; hr; fi
+               else
+                 err "无效的序号"
+               fi ;;
+           esac
+         fi
          pause ;;
-      2) chain_pick "选择链路" && { echo; surge_snippet "$PICKED"; hr; }; pause ;;
-      3) chain_pick "选择链路" && {
-           if [ "${CV[$PICKED.C_SVC]}" != wg ]; then warn "该链路是 SS2022"; else
-             local k; for k in $(client_list "$PICKED"); do
-               echo; echo "${BLD}# 客户端 $k${RST}"; client_wgconf "$PICKED" "$k"
-               if has qrencode || pkg_install qrencode >/dev/null 2>&1; then client_wgconf "$PICKED" "$k" | qrencode -t ansiutf8; fi
+      4) write_outputs; cls; cat "$CTL/output/surge.conf"; hr
+         ok "已保存到 $CTL/output/surge.conf"
+         info "导入方法：复制上方内容 → Surge「配置」→「新建空配置」/ 编辑文本 → 粘贴保存；或使用选项 1/3 导入到现有配置"
+         pause ;;
+      5) chain_pick "选择链路" && {
+           if [ -n "${CHAIN_ERR[$PICKED]}" ]; then err "链路 $PICKED 无效：${CHAIN_ERR[$PICKED]}"
+           elif [ "${CV[$PICKED.C_SVC]}" != wg ]; then warn "该链路是 SS2022，请使用选项 1/2 导出 ss:// 链接"
+           else
+             write_outputs
+             local k conf
+             for k in $(client_list "$PICKED"); do
+               conf=$(client_wgconf "$PICKED" "$k")
+               echo; echo "${BLD}# 客户端 $k${RST} ${DIM}($CTL/output/$PICKED-$k.conf)${RST}"
+               printf '%s\n' "$conf"
+               echo
+               print_qr "$conf"
              done
            fi; }
          pause ;;
-      4) chain_pick "选择链路" && { [ "${CV[$PICKED.C_SVC]}" = ss ] && { echo; ss_uri "$PICKED"; echo; } || warn "该链路不是 SS2022"; }; pause ;;
+      6) write_outputs
+         if [ -s "$CTL/output/sub.txt" ]; then
+           echo; hr; cat "$CTL/output/sub.txt"; hr
+           ok "已保存到 $CTL/output/sub.txt（命令行：wgr uri --b64）"
+         else
+           warn "还没有有效链路"
+         fi
+         pause ;;
       *) return ;;
     esac
   done
@@ -3208,13 +3398,17 @@ EOF
   title "第 3 步：部署到服务器"
   if yesno "现在一键部署到所有服务器？" y; then
     if deploy_all; then
-      rm -f "$CTL/state/dirty"; write_outputs
+      rm -f "$CTL/state/dirty"; load_all; write_outputs
       echo; ok "${BLD}部署完成！${RST}"
-      echo; echo "${BLD}你的 Surge 配置片段：${RST}"; hr
-      load_all; local c
-      for c in "${CHAINS[@]}"; do [ -z "${CHAIN_ERR[$c]}" ] && surge_snippet "$c"; done
-      hr
-      info "完整 Surge 配置文件：$CTL/output/surge.conf（主菜单 5 可随时查看）"
+      if [ -s "$CTL/output/uris.txt" ]; then
+        echo; echo "${BLD}分享链接（wireguard:// · ss://，可直接导入或转换）：${RST}"; hr
+        cat "$CTL/output/uris.txt"
+        hr
+        echo; echo "${BLD}Surge 配置片段（可直接粘贴到现有配置）：${RST}"; hr
+        surge_snippets_all
+        hr
+      fi
+      info "导出文件已保存到 $CTL/output/（uris.txt · surge-nodes.conf · surge.conf，主菜单 5 可随时查看）"
       info "主菜单 6 可查看实时流量与各机器连接状态"
     fi
   fi
@@ -3359,7 +3553,8 @@ WireGuard-Relay v$VERSION — WireGuard + iptables 多机中转组网
   (无参数)          打开交互菜单
   status [--once]   实时状态面板
   deploy [节点]     同步配置到全部/指定节点
-  surge             输出完整 Surge 配置
+  surge [--nodes|<链路>] 输出完整 Surge 配置 / 节点片段
+  uri [<链路>|--b64]     输出 wireguard:// · ss:// 分享链接（--b64 输出 Base64）
   topo              拓扑总览
   export <节点>     导出手动部署命令 / 被控端接入命令
   test              链路实测 + 故障诊断（控制端）
@@ -3401,7 +3596,22 @@ main() {
              if [ -n "${2:-}" ]; then node_exists "$2" || die "节点 $2 不存在"; deploy_node "$2"
              else deploy_all && rm -f "$CTL/state/dirty"; fi
              load_all; write_outputs ;;
-    surge)   ctl_prepare; load_all; surge_full ;;
+    surge)   ctl_prepare; load_all
+             case ${2:-} in
+               "") surge_full ;;
+               --nodes|--snippet) surge_snippets_all ;;
+               *) chain_exists "$2" || die "链路 $2 不存在"
+                  [ -z "${CHAIN_ERR[$2]}" ] || die "链路 $2 无效：${CHAIN_ERR[$2]}"
+                  surge_snippet "$2" ;;
+             esac ;;
+    uri|uris) ctl_prepare; load_all
+              case ${2:-} in
+                "") all_uris ;;
+                --b64|--base64) all_uris_b64 ;;
+                *) chain_exists "$2" || die "链路 $2 不存在"
+                   [ -z "${CHAIN_ERR[$2]}" ] || die "链路 $2 无效：${CHAIN_ERR[$2]}"
+                   chain_uris "$2" ;;
+              esac ;;
     topo)    ctl_prepare; show_topology ;;
     export)  ctl_prepare; load_all; node_exists "${2:-}" || die "用法: wgr export <节点>"
              if [ "${NV[$2.N_MODE]}" = agent ]; then server_ensure >/dev/null && join_command "$2"
