@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.2.1"
+VERSION="1.2.2"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/
@@ -609,12 +609,23 @@ firewall_open() { # 自动放行系统防火墙（firewalld 使用独立的 nfta
   fi
 }
 
+agent_cleanup_local() { # 非被控端模式部署时，自动清理旧的被控端定时任务，防止拉回旧配置覆盖新配置
+  [ -n "${WGR_FROM_AGENT:-}" ] && return 0
+  if [ -f "$AGENT_ENV" ] || [ -f /etc/systemd/system/wgrelay-agent.timer ]; then
+    systemctl disable --now wgrelay-agent.timer wgrelay-agent.service >/dev/null 2>&1
+    rm -f /etc/systemd/system/wgrelay-agent.timer /etc/systemd/system/wgrelay-agent.service "$AGENT_ENV" "$BASE"/run/agent.*
+    systemctl daemon-reload >/dev/null 2>&1
+    info "已清理旧的被控端定时任务（避免旧配置回滚）"
+  fi
+}
+
 apply_local() {
   need_root
   has systemctl || die "需要使用 systemd 的 Linux 发行版（Debian/Ubuntu/CentOS/Rocky/Alma 等）"
   [ -f "$NODE_DIR/node.env" ] || die "未找到节点配置 $NODE_DIR/node.env"
   load_node_env
   title "应用节点配置：$NODE_NAME ($(hostname))"
+  agent_cleanup_local
   need_cmds iptables:iptables ip:iproute ping:ping curl:curl || return 1
   local rc=0
   if [ -f "$NODE_DIR/wgr0.conf" ] || [ -f "$NODE_DIR/wgc0.conf" ]; then ensure_wg || return 1; fi
@@ -779,9 +790,9 @@ agent_run() {
         rm -f "$tmp/b/meta"
         rm -rf "$NODE_DIR.new"; cp -a "$tmp/b" "$NODE_DIR.new"; rm -rf "$NODE_DIR"; mv "$NODE_DIR.new" "$NODE_DIR"; chmod 700 "$NODE_DIR"
         if [ -n "${AGENT_VERBOSE:-}" ]; then
-          ( apply_local ) 2>&1 | tee "$BASE/run/agent.log"; rc=${PIPESTATUS[0]}
+          ( WGR_FROM_AGENT=1 apply_local ) 2>&1 | tee "$BASE/run/agent.log"; rc=${PIPESTATUS[0]}
         else
-          ( apply_local ) > "$BASE/run/agent.log" 2>&1; rc=$?
+          ( WGR_FROM_AGENT=1 apply_local ) > "$BASE/run/agent.log" 2>&1; rc=$?
         fi
         echo "$rc" > "$BASE/run/agent.rc"; echo "$HASH" > "$BASE/run/agent.last"; date +%s > "$BASE/run/agent.time"
         if [ "$rc" = 0 ]; then echo "$HASH" > "$BASE/run/agent.applied"; rm -f "$BASE/run/agent.fail"
@@ -1421,8 +1432,9 @@ deploy_node() { # deploy_node 节点
         if [ -t 0 ] && yesno "现在配置 SSH 免密登录？" y; then ssh_setup_key "$n" || { rm -rf "$tmp"; return 1; }
         else rm -rf "$tmp"; return 1; fi
       fi
+      agent_revoke "$n"
       info "推送脚本与配置..."
-      if rsh "$n" "mkdir -p /usr/local/bin && cat > $BIN.new && chmod 755 $BIN.new && mv -f $BIN.new $BIN" < "$BIN" \
+      if rsh "$n" "systemctl disable --now wgrelay-agent.timer wgrelay-agent.service >/dev/null 2>&1; rm -f /etc/systemd/system/wgrelay-agent.timer /etc/systemd/system/wgrelay-agent.service $AGENT_ENV $BASE/run/agent.*; mkdir -p /usr/local/bin && cat > $BIN.new && chmod 755 $BIN.new && mv -f $BIN.new $BIN" < "$BIN" \
          && tar -C "$tmp/b" -czf - . | rsh "$n" "rm -rf $NODE_DIR.new && mkdir -p $NODE_DIR.new && tar -xzf - -C $NODE_DIR.new && rm -rf $NODE_DIR && mv $NODE_DIR.new $NODE_DIR && chmod 700 $NODE_DIR"; then
         rsh_apply_with_proxy "$n" || rc=1
       else
@@ -1447,6 +1459,7 @@ deploy_node() { # deploy_node 节点
 deploy_all() {
   load_all
   [ ${#NODES[@]} -eq 0 ] && { warn "还没有节点"; return 1; }
+  serve_gc
   local c bad=0
   for c in "${CHAINS[@]}"; do
     [ -n "${CHAIN_ERR[$c]}" ] && { warn "链路 $c 配置无效，将跳过：${CHAIN_ERR[$c]}"; bad=1; }
@@ -1616,6 +1629,29 @@ ss_prefetch() { # 为被控端缓存 shadowsocks-rust（被控端无需访问 Gi
   done
 }
 
+agent_revoke() { # 删除某节点在控制端接入服务中残留的加密配置包与状态
+  local key=${NV[$1.N_AGENT_KEY]:-} id
+  [ -n "$key" ] || return 0
+  id=$(agent_id "$key")
+  rm -f "$CTL/serve/b/$id" "$CTL/serve/s/$id" "$CTL/serve/u/$id"
+}
+
+serve_gc() { # 清理不再处于被控端模式的残留配置包（保留 24 小时内的待卸载指令）
+  [ -d "$CTL/serve/b" ] || return 0
+  local keep_ids=" " n f id
+  for n in "${NODES[@]}"; do
+    [ "${NV[$n.N_MODE]}" = agent ] && [ -n "${NV[$n.N_AGENT_KEY]}" ] && keep_ids+="$(agent_id "${NV[$n.N_AGENT_KEY]}") "
+  done
+  [ -d "$CTL/serve/u" ] && find "$CTL/serve/u" -type f -mmin +1440 -delete 2>/dev/null
+  for f in "$CTL/serve/b"/*; do
+    [ -e "$f" ] || continue
+    id=$(basename "$f")
+    [[ $keep_ids == *" $id "* ]] && continue
+    [ -f "$CTL/serve/u/$id" ] && continue
+    rm -f "$CTL/serve/b/$id" "$CTL/serve/s/$id"
+  done
+}
+
 agent_publish() { # agent_publish 节点 [uninstall] —— 加密发布配置包，设置 PUB_HASH
   local n=$1 key=${NV[$1.N_AGENT_KEY]} id tmp h
   [ -n "$key" ] || { err "$n 缺少接入密钥"; return 1; }
@@ -1630,7 +1666,7 @@ agent_publish() { # agent_publish 节点 [uninstall] —— 加密发布配置�
   } > "$tmp/b/meta"
   tar -C "$tmp/b" -czf - . | seal "$key" > "$CTL/serve/b/$id.tmp" && mv -f "$CTL/serve/b/$id.tmp" "$CTL/serve/b/$id"
   rm -rf "$tmp"
-  [ "${2:-}" = uninstall ] && return 0
+  if [ "${2:-}" = uninstall ]; then mkdir -p "$CTL/serve/u"; touch "$CTL/serve/u/$id"; return 0; fi
   [ "${NV[$n.N_EXIT_SS]}" = 1 ] && ss_prefetch
   PUB_HASH=$h; mkdir -p "$CTL/state"; echo "$h" > "$CTL/state/$n.hash"
 }
@@ -2453,8 +2489,8 @@ node_edit() {
        ask mm "管理方式" "$cur"
        case $mm in
          2) N_MODE=agent; server_ensure || return; [ -z "$N_AGENT_KEY" ] && N_AGENT_KEY=$(gen_key); ask_agent_relay ;;
-         3) N_MODE=manual; N_RELAY_VIA=""; N_RELAY_HOST=""; N_RELAY_PORT="" ;;
-         *) N_MODE=ssh; N_RELAY_VIA=""; N_RELAY_HOST=""; N_RELAY_PORT=""; ask_ssh ;;
+         3) agent_revoke "$N_NAME"; N_MODE=manual; N_RELAY_VIA=""; N_RELAY_HOST=""; N_RELAY_PORT="" ;;
+         *) agent_revoke "$N_NAME"; N_MODE=ssh; N_RELAY_VIA=""; N_RELAY_HOST=""; N_RELAY_PORT=""; ask_ssh ;;
        esac ;;
     2) ask_pub "$N_PUB"; [ -z "$N_PUB" ] && [ -z "$N_LAN" ] && [ "$N_WG" != 1 ] && { info "无公网/内网入口的机器需开启 WireGuard"; ask_wg; } ;;
     3) ask_lan "$N_LAN" ;;
@@ -2485,8 +2521,10 @@ node_delete() {
     case ${NV[$n.N_MODE]} in
       local) ( uninstall_local ) ;;
       agent) agent_publish "$n" uninstall && info "已下发卸载指令，$n 会在 30 秒内自动卸载" ;;
-      *) node_exec "$n" "$BIN _uninstall" </dev/null ;;
+      *) agent_revoke "$n"; node_exec "$n" "$BIN _uninstall" </dev/null ;;
     esac
+  else
+    agent_revoke "$n"
   fi
   for c in "${used[@]}"; do rm -rf "$CTL/chains/$c.env" "$CTL/clients/$c"; done
   local o
