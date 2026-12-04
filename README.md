@@ -10,6 +10,7 @@
 - 🔌 **无需 SSH 也能集中控制（v1.1 / v1.2）**：被控端只需执行**一次**控制端给出的接入命令，之后控制端的所有修改 30 秒内自动同步，状态实时回传；脚本、配置、shadowsocks-rust / snell-server 全部由控制端提供，**被控端完全不需要访问 GitHub**。
 - 🌉 **专为无公网 IP 的 IX 机器深度优化（v1.2）**：即使 IX 机只能从前置机（如腾讯云 BGP）SSH 登录、且连控制端也无法直连，也支持**经前置机内网中转接入控制端**、**SSH 跳板机（ProxyJump）**、**前置机一键离线 SSH 推送**以及 **IX 内网直转 / 内网 WireGuard**。
 - 🩺 **链路实测 + 故障诊断（v1.1）**：从控制端模拟 Surge 真实走完整条链路，失败时自动定位到「哪台机器、哪个端口、哪个方向」没放行。
+- 🚀 **BBR 智能调优与上下行实测优选（v1.4）**：独立主菜单分支，自动探测内核/BBR 版本（v1/v2/v3）、内存与 CPU，按实测 RTT 与带宽动态计算内存安全 BDP 缓冲区，内置零依赖双向测速对比 `fq` / `fq_codel` / `cake` 与窗口方案并自动应用最优组合，支持实时刷新主网卡队列、被控端同步与一键回滚。
 - 🔁 **稳定可靠**：规则开机自动恢复；每 2 分钟健康检查，目标为域名（DDNS）时自动更新；规则被其他程序清空会自动补回；配置变更 WireGuard 尽量热更新，不中断现有连接。
 
 ---
@@ -43,7 +44,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-R
   8) 云防火墙放行清单（每台机器要开哪些端口）
   9) 拓扑总览
   10) 普通端口转发（单机 iptables 转发 / DDNS）
-  11) 工具箱（接入服务 · 无 GitHub 部署 · BBR · 卸载 · 更新）
+  11) BBR 智能调优（内核/BDP 诊断 · 上下行实测优选 · 回滚）
+  12) 工具箱（接入服务 · 无 GitHub 部署 · 卸载 · 更新）
 ```
 
 ---
@@ -345,7 +347,18 @@ Snell 落地生成的片段示例（支持 v4 / v5 / v6，v4/v5 可选 `obfs=htt
 
 ## 普通端口转发
 
-菜单 `8` 提供经典的单机 iptables 端口转发（与链路互不干扰）：在任意节点上把 `本机端口` 转发到 `任意 IP/域名:端口`，支持 TCP/UDP，目标是域名时自动跟随 DDNS 变化。
+菜单 `10` 提供经典的单机 iptables 端口转发（与链路互不干扰）：在任意节点上把 `本机端口` 转发到 `任意 IP/域名:端口`，支持 TCP/UDP，目标是域名时自动跟随 DDNS 变化。
+
+---
+
+## BBR 智能调优（v1.4）
+
+主菜单 `11` 或命令 `wgr bbr` 进入 **BBR 智能调优** 独立分支，支持所有节点（含被控端自动下发持久化）：
+
+- **全自动智能调试并择优**：自动探测节点内核支持的拥塞算法（`bbr` / `bbr2`，识别 BBRv1/v2/v3）与队列调度（`fq` / `fq_codel` / `cake`），通过内置免依赖双向测速（支持**节点间真实双向测速**或**单机公网测速**）依次对比 `baseline`、`balanced`、`highspeed`、`fq_codel`、`cake` 等方案的**上行 ↑ / 下行 ↓ 速率、RTT 与 TCP 重传**，综合评分自动选出最优方案并持久化（可选一键双向同步到对端节点）。
+- **按硬件与 BDP 智能自计算**：根据机器物理内存（防止 512MB/1GB 小内存 VPS OOM）、CPU 核数、链路 RTT 与目标带宽动态计算最佳 `tcp_rmem` / `tcp_wmem` / `rmem_max` / `wmem_max` / `udp_*_min` / `tcp_notsent_lowat` / `tcp_adv_win_scale` / `tcp_slow_start_after_idle=0` / `tcp_mtu_probing=1` / `tcp_fastopen=3`。
+- **实时生效无需重启**：除写入 `/etc/sysctl.d/99-zz-wgrelay-bbr.conf` 外，同步调用 `tc qdisc replace` 立即刷新主网卡当前队列并在开机/规则重载时自动保持。
+- **自动备份与一键回滚**：首次调优前自动备份原始内核网络参数与网卡队列到 `/etc/wgrelay/bbr.backup`，随时一键恢复原始状态（含被控端远程下发回滚）。
 
 ---
 
@@ -364,7 +377,7 @@ wgr ports           云防火墙放行清单（控制端）
 wgr check           本机自检（任意节点）
 wgr join <地址> <密钥>  被控端接入控制端（无需 SSH）
 wgr sync            被控端立即从控制端同步
-wgr bbr             为全部节点开启 BBR
+wgr bbr [命令]          BBR 智能调优：status | auto [节点] | bench [节点A] [节点B|--public] | profile <节点> <方案> | rollback [节点]
 wgr update          更新脚本
 wgr uninstall       卸载本机（含控制端数据）
 ```
@@ -395,6 +408,7 @@ wgr uninstall       卸载本机（含控制端数据）
 | `wgrelay.service` / `wgrelay-check.timer` | iptables 规则开机恢复 / 每 2 分钟健康检查 |
 | `wgr-ss.service` | Shadowsocks 2022 落地（shadowsocks-rust） |
 | `wgr-snell.service` | Snell 落地（`/usr/local/bin/snell-server-v4\|v5\|v6` + `/etc/wgrelay/snell.conf`） |
+| `/etc/sysctl.d/99-zz-wgrelay-bbr.conf` | BBR 智能调优持久化配置（原始备份位于 `/etc/wgrelay/bbr.backup`） |
 | `wgrelay-server.service` | 控制端接入服务（被控端拉取配置、上报状态） |
 | `wgrelay-agent.timer` / `/etc/wgrelay/agent.env` | 被控端：每 30 秒同步一次 / 接入信息 |
 

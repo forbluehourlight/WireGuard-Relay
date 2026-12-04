@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.3.0"
+VERSION="1.4.0"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/
@@ -25,6 +25,9 @@ SNELL_V6_VER=v6.0.0
 MARK="# managed-by: wgrelay"
 AGENT_ENV=$BASE/agent.env             # 被控端（无需 SSH）接入信息
 SRV_PORT_DEFAULT=37820                # 控制端接入服务默认端口（TCP）
+BBR_CONF=/etc/sysctl.d/99-zz-wgrelay-bbr.conf
+BBR_BAK=$BASE/bbr.backup
+BBR_BENCH_PORT=37891                  # BBR 节点间测速临时端口（测完自动关闭）
 
 if [ -z "${BASH_VERSION:-}" ]; then echo "请使用 bash 运行此脚本"; exit 1; fi
 if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
@@ -683,6 +686,7 @@ rules_apply() {
     done
     n=$((n + 1))
   done < "$BASE/run/resolved"
+  bbr_reapply_qdisc_if_managed
   [ "$mode" = --quiet ] || ok "iptables 规则已应用（$n 条转发）"
 }
 
@@ -759,6 +763,11 @@ apply_local() {
   wg_sync_iface wgc0 || rc=1
   ss_sync || rc=1
   snell_sync || rc=1
+  if [ -f "$NODE_DIR/bbr.env" ]; then
+    bbr_apply_local || rc=1
+  elif [ -f "$NODE_DIR/bbr.rollback" ] && { [ -f "$BBR_CONF" ] || [ -f /etc/sysctl.d/99-wgrelay-bbr.conf ] || [ -f "$BBR_BAK" ]; }; then
+    bbr_rollback_local || rc=1
+  fi
   units_install
   firewall_open
   rules_apply || rc=1
@@ -785,9 +794,10 @@ uninstall_local() { # uninstall_local [all]
   rm -f /etc/systemd/system/wgrelay.service /etc/systemd/system/wgrelay-check.service \
         /etc/systemd/system/wgrelay-check.timer /etc/systemd/system/wgr-ss.service \
         /etc/systemd/system/wgr-snell.service /etc/sysctl.d/98-wgrelay.conf \
-        /etc/sysctl.d/99-zz-wgrelay.conf /etc/systemd/system/wgrelay-agent.service /etc/systemd/system/wgrelay-agent.timer
+        /etc/sysctl.d/99-zz-wgrelay.conf /etc/sysctl.d/99-wgrelay-bbr.conf "$BBR_CONF" \
+        /etc/systemd/system/wgrelay-agent.service /etc/systemd/system/wgrelay-agent.timer
   systemctl daemon-reload 2>/dev/null
-  rm -rf "$NODE_DIR" "$BASE/run" "$BASE/ss.json" "$BASE/snell.conf" "$AGENT_ENV"
+  rm -rf "$NODE_DIR" "$BASE/run" "$BASE/ss.json" "$BASE/snell.conf" "$BBR_BAK" "$AGENT_ENV"
   if [ "${1:-}" = all ]; then
     systemctl disable --now wgrelay-server.service >/dev/null 2>&1
     rm -f /etc/systemd/system/wgrelay-server.service; systemctl daemon-reload 2>/dev/null
@@ -1015,6 +1025,15 @@ status_local() {
   echo "SYS $(cut -d. -f1 /proc/uptime) $(cut -d' ' -f1 /proc/loadavg) ${mem:-0}"
   echo "NOW $(date +%s)"
   echo "FWDON $(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)"
+  local b_cca b_qd b_nic b_nq b_prof b_mem b_cpu b_ver
+  b_cca=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo -)
+  b_qd=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo -)
+  b_nic=$(bbr_default_nic); b_nq=""; [ -n "$b_nic" ] && has tc && b_nq=$(tc qdisc show dev "$b_nic" 2>/dev/null | awk 'NR==1{print $2}')
+  b_prof=$(awk -F= '/^# profile=/{print $2; exit}' "$BBR_CONF" 2>/dev/null || true)
+  b_mem=$(awk '/^MemTotal/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+  b_cpu=$(nproc 2>/dev/null || echo 1)
+  b_ver=$(bbr_detect_ver)
+  echo "BBR ${b_cca:-?} ${b_nq:-${b_qd:-?}} ${b_prof:-none} ${b_ver:-none} $(uname -r 2>/dev/null || echo -) ${b_mem:-0} ${b_cpu:-1}"
   local ips
   ips=$(ip -o -4 addr show scope global 2>/dev/null | awk '$2!="wgr0" && $2!="wgc0" && $2!~/^docker|^br-|^veth|^lo/{split($4,a,"/"); print a[1]}' | paste -sd' ' -)
   [ -n "$ips" ] && echo "IPS $ips"
@@ -1061,10 +1080,511 @@ diag_local() {
   for u in wgrelay.service wgrelay-check.timer wg-quick@wgr0 wg-quick@wgc0 wgr-ss wgr-snell; do
     printf '  %-22s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null)"
   done
-  echo; echo "${BLD}# 内核转发${RST} ip_forward=$(sysctl -n net.ipv4.ip_forward 2>/dev/null)  拥塞控制=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
+  echo; echo "${BLD}# 内核转发${RST} ip_forward=$(sysctl -n net.ipv4.ip_forward 2>/dev/null)  拥塞控制=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)  队列=$(sysctl -n net.core.default_qdisc 2>/dev/null)"
 }
 
-BBR_CMD='modprobe tcp_bbr >/dev/null 2>&1; printf "net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n" > /etc/sysctl.d/99-wgrelay-bbr.conf; sysctl -q -p /etc/sysctl.d/99-wgrelay-bbr.conf >/dev/null 2>&1; echo "拥塞控制: $(sysctl -n net.ipv4.tcp_congestion_control)"'
+# ============================================================
+#  BBR 智能调优引擎（节点端：硬件/BDP 计算 · 应用/回滚 · 双向测速）
+# ============================================================
+BBR_SYSCTL_KEYS="net.core.default_qdisc net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.udp_rmem_min net.ipv4.udp_wmem_min net.ipv4.tcp_notsent_lowat net.ipv4.tcp_adv_win_scale net.core.netdev_max_backlog net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.core.optmem_max net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_mtu_probing net.ipv4.tcp_window_scaling net.ipv4.tcp_sack net.ipv4.tcp_timestamps net.ipv4.tcp_fastopen net.ipv4.tcp_tw_reuse net.ipv4.tcp_fin_timeout net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_keepalive_probes net.ipv4.tcp_ecn"
+
+bbr_default_nic() {
+  ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
+bbr_detect_ver() {
+  local avail mv krel
+  avail=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null)
+  mv=$(cat /sys/module/tcp_bbr/version 2>/dev/null || modinfo -F version tcp_bbr 2>/dev/null)
+  krel=$(uname -r 2>/dev/null)
+  if [[ $mv == 3* ]]; then echo v3
+  elif [[ $mv == 2* ]]; then echo v2
+  elif [[ $avail == *bbr* ]]; then
+    if [[ ${krel,,} == *xanmod* ]] && [ "$(printf '%s\n6.6\n' "${krel%%-*}" | sort -V | head -1)" = 6.6 ]; then
+      echo v3
+    else
+      echo v1
+    fi
+  elif [[ $avail == *bbr2* ]]; then echo v2
+  elif [[ $avail == *bbrplus* ]]; then echo plus
+  else echo none; fi
+}
+bbr_qdisc_ok() { # bbr_qdisc_ok fq|fq_codel|cake
+  local q=$1 krel
+  krel=$(uname -r 2>/dev/null)
+  modprobe -q "sch_$q" 2>/dev/null || true
+  if [ "$(sysctl -n net.core.default_qdisc 2>/dev/null)" = "$q" ]; then return 0; fi
+  grep -qw "sch_$q" /proc/modules 2>/dev/null && return 0
+  grep -q "sch_${q}\.ko" "/lib/modules/$krel/modules.builtin" 2>/dev/null && return 0
+  grep -q "sch_${q}\.ko" "/lib/modules/$krel/modules.dep" 2>/dev/null && return 0
+  [ "$q" = fq ] || [ "$q" = fq_codel ]
+}
+bbr_apply_qdisc_live() { # bbr_apply_qdisc_live fq|fq_codel|cake —— 立即刷新主网卡队列（无需重启）
+  local q=$1 nic
+  has tc || return 0
+  nic=$(bbr_default_nic)
+  [ -n "$nic" ] || return 0
+  if [ "$q" = cake ]; then
+    tc qdisc replace dev "$nic" root cake besteffort nat wash 2>/dev/null \
+      || tc qdisc replace dev "$nic" root cake 2>/dev/null \
+      || tc qdisc replace dev "$nic" root fq_codel 2>/dev/null \
+      || tc qdisc replace dev "$nic" root fq 2>/dev/null || true
+  else
+    tc qdisc replace dev "$nic" root "$q" 2>/dev/null || true
+  fi
+}
+bbr_backup_local() { # 首次调优前自动备份原始内核网络参数，支持一键回滚
+  [ -f "$BBR_BAK" ] && return 0
+  mkdir -p "$BASE"
+  local k v nic nq
+  nic=$(bbr_default_nic)
+  nq=""; [ -n "$nic" ] && has tc && nq=$(tc qdisc show dev "$nic" 2>/dev/null | awk 'NR==1{print $2}')
+  {
+    echo "# wgrelay bbr backup $(date '+%F %T')"
+    echo "# orig_nic=${nic:-}"
+    echo "# orig_qdisc=${nq:-}"
+    for k in $BBR_SYSCTL_KEYS; do
+      v=$(sysctl -n "$k" 2>/dev/null) || continue
+      [ -n "$v" ] && printf '%s = %s\n' "$k" "$v"
+    done
+  } > "$BBR_BAK.tmp" && mv -f "$BBR_BAK.tmp" "$BBR_BAK"
+  chmod 600 "$BBR_BAK"
+}
+bbr_calc_conf() { # bbr_calc_conf profile mem_mb cpus rtt_ms bw_mbps [cca] [qdisc] -> 输出 sysctl 配置文本
+  local prof=${1:-auto} mem=${2:-1024} cpus=${3:-1} rtt=${4:-60} bw=${5:-500} cca=${6:-} qdisc=${7:-}
+  [[ $mem =~ ^[0-9]+$ ]] || mem=1024; [ "$mem" -lt 128 ] && mem=128
+  [[ $cpus =~ ^[0-9]+$ ]] || cpus=1;  [ "$cpus" -lt 1 ] && cpus=1
+  [[ $rtt =~ ^[0-9]+$ ]] || rtt=60;   [ "$rtt" -lt 5 ] && rtt=5; [ "$rtt" -gt 500 ] && rtt=500
+  [[ $bw =~ ^[0-9]+$ ]] || bw=500;    [ "$bw" -lt 20 ] && bw=20; [ "$bw" -gt 10000 ] && bw=10000
+
+  # 按物理内存计算安全缓冲区上限（防止低配 512M/1G VPS OOM）
+  local cap=33554432
+  if   [ "$mem" -lt 384 ];  then cap=8388608
+  elif [ "$mem" -lt 768 ];  then cap=16777216
+  elif [ "$mem" -lt 1800 ]; then cap=33554432
+  elif [ "$mem" -lt 3800 ]; then cap=67108864
+  else cap=134217728; fi
+
+  # BDP (bytes) = bw(Mbps) * rtt(ms) * 125
+  local bdp=$(( bw * rtt * 125 )) target min_b max_b notsent adv_win tcp_rdef tcp_wdef backlog somax optmem buf_def
+  case $prof in
+    balanced)
+      [ -z "$qdisc" ] && qdisc=fq
+      min_b=8388608; max_b=$(( cap < 33554432 ? cap : 33554432 ))
+      target=$(( bdp * 2 ))
+      notsent=131072; adv_win=1; tcp_rdef=131072; tcp_wdef=65536 ;;
+    highspeed)
+      [ -z "$qdisc" ] && qdisc=fq
+      min_b=$(( cap < 33554432 ? cap : 33554432 )); max_b=$cap
+      target=$(( bdp * 4 ))
+      notsent=524288; adv_win=2; tcp_rdef=262144; tcp_wdef=131072 ;;
+    cake)
+      [ -z "$qdisc" ] && qdisc=cake
+      min_b=8388608; max_b=$(( cap < 33554432 ? cap : 33554432 ))
+      target=$(( bdp * 2 ))
+      notsent=65536; adv_win=1; tcp_rdef=131072; tcp_wdef=65536 ;;
+    fq_codel)
+      [ -z "$qdisc" ] && qdisc=fq_codel
+      min_b=8388608; max_b=$(( cap < 33554432 ? cap : 33554432 ))
+      target=$(( bdp * 2 ))
+      notsent=131072; adv_win=1; tcp_rdef=131072; tcp_wdef=65536 ;;
+    *) # auto / custom
+      [ -z "$qdisc" ] && qdisc=fq
+      if [ "$rtt" -ge 100 ] || [ "$bw" -ge 800 ]; then
+        min_b=$(( cap < 16777216 ? cap : 16777216 )); max_b=$cap
+        target=$(( bdp * 3 ))
+        notsent=262144; adv_win=2; tcp_rdef=262144; tcp_wdef=131072
+      else
+        min_b=$(( cap < 16777216 ? cap : 16777216 )); max_b=$(( cap < 33554432 ? cap : 33554432 ))
+        target=$(( bdp * 2 ))
+        notsent=131072; adv_win=1; tcp_rdef=131072; tcp_wdef=65536
+      fi ;;
+  esac
+  [ -z "$cca" ] && cca=bbr
+  [ "$target" -lt "$min_b" ] && target=$min_b
+  [ "$target" -gt "$max_b" ] && target=$max_b
+
+  # 向上规整到 4M/8M/16M/32M/64M/128M（不超过 max_b）
+  local buf_max=4194304 s
+  for s in 4194304 8388608 16777216 33554432 67108864 134217728; do
+    buf_max=$s
+    [ "$s" -ge "$target" ] && break
+  done
+  [ "$buf_max" -gt "$max_b" ] && buf_max=$max_b
+
+  if [ "$mem" -lt 768 ]; then
+    buf_def=262144; backlog=4096; somax=4096; optmem=65536
+  elif [ "$mem" -lt 1800 ]; then
+    buf_def=1048576; backlog=16384; somax=8192; optmem=131072
+  else
+    buf_def=2097152; backlog=32768; somax=16384; optmem=262144
+    [ "$prof" = highspeed ] && [ "$cpus" -ge 2 ] && backlog=65536
+  fi
+
+  cat <<EOF
+$MARK  bbr
+# profile=$prof
+# rtt=$rtt
+# bw=$bw
+# cca=$cca
+# qdisc=$qdisc
+# bdp_kb=$(( bdp / 1024 ))
+# buf_mb=$(( buf_max / 1048576 ))
+net.core.default_qdisc = $qdisc
+net.ipv4.tcp_congestion_control = $cca
+net.core.rmem_max = $buf_max
+net.core.wmem_max = $buf_max
+net.core.rmem_default = $buf_def
+net.core.wmem_default = $buf_def
+net.core.optmem_max = $optmem
+net.core.netdev_max_backlog = $backlog
+net.core.somaxconn = $somax
+net.ipv4.tcp_max_syn_backlog = $somax
+net.ipv4.tcp_rmem = 4096 $tcp_rdef $buf_max
+net.ipv4.tcp_wmem = 4096 $tcp_wdef $buf_max
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+net.ipv4.tcp_notsent_lowat = $notsent
+net.ipv4.tcp_adv_win_scale = $adv_win
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 5
+net.ipv4.tcp_ecn = 2
+EOF
+}
+
+bbr_probe_local() { # 输出机器可读的本机 BBR 与内核网络参数
+  modprobe -q tcp_bbr 2>/dev/null || true
+  modprobe -q tcp_bbr2 2>/dev/null || true
+  modprobe -q tcp_bbrplus 2>/dev/null || true
+  local nic nq mem cpus avail qlist="" q prof
+  nic=$(bbr_default_nic)
+  nq=""; [ -n "$nic" ] && has tc && nq=$(tc qdisc show dev "$nic" 2>/dev/null | awk 'NR==1{print $2}')
+  mem=$(awk '/^MemTotal/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 512)
+  cpus=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+  avail=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null)
+  for q in fq fq_codel cake; do bbr_qdisc_ok "$q" && qlist+="$q "; done
+  prof=$(awk -F= '/^# profile=/{print $2; exit}' "$BBR_CONF" 2>/dev/null)
+  echo "KERNEL=$(uname -r 2>/dev/null || echo -)"
+  echo "MEM_MB=${mem:-512}"
+  echo "CPUS=${cpus:-1}"
+  echo "NIC=${nic:--}"
+  echo "BBR_VER=$(bbr_detect_ver)"
+  echo "AVAIL_CCA=${avail:-cubic}"
+  echo "AVAIL_QDISC=${qlist% }"
+  echo "CCA=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo -)"
+  echo "DEF_QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo -)"
+  echo "NIC_QDISC=${nq:--}"
+  echo "RMEM_MAX=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)"
+  echo "WMEM_MAX=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)"
+  echo "TCP_RMEM=$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | tr '\t' ' ')"
+  echo "TCP_WMEM=$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null | tr '\t' ' ')"
+  echo "NOTSENT=$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null || echo -)"
+  echo "SLOW_START=$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null || echo -)"
+  echo "MTU_PROBE=$(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null || echo -)"
+  echo "TFO=$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo -)"
+  echo "ADV_WIN=$(sysctl -n net.ipv4.tcp_adv_win_scale 2>/dev/null || echo -)"
+  echo "BACKLOG=$(sysctl -n net.core.netdev_max_backlog 2>/dev/null || echo -)"
+  echo "ECN=$(sysctl -n net.ipv4.tcp_ecn 2>/dev/null || echo -)"
+  echo "PROFILE=${prof:-none}"
+  echo "HAS_BACKUP=$([ -f "$BBR_BAK" ] && echo 1 || echo 0)"
+  echo "HAS_PY3=$(has python3 && echo 1 || echo 0)"
+  echo "HAS_TC=$(has tc && echo 1 || echo 0)"
+}
+
+bbr_apply_local() { # bbr_apply_local [profile] [rtt] [bw] [cca] [qdisc] [--temp]
+  need_root
+  local prof=${1:-} rtt=${2:-} bw=${3:-} cca=${4:-} qdisc=${5:-} temp=0
+  [ "${6:-}" = --temp ] && temp=1
+  if [ -z "$prof" ] && [ -f "$NODE_DIR/bbr.env" ]; then
+    local BBR_PROFILE="" BBR_RTT="" BBR_BW="" BBR_CCA="" BBR_QDISC=""
+    . "$NODE_DIR/bbr.env"
+    prof=$BBR_PROFILE; rtt=$BBR_RTT; bw=$BBR_BW; cca=$BBR_CCA; qdisc=$BBR_QDISC
+  fi
+  [ -z "$prof" ] && prof=auto
+  [ -z "$rtt" ] && rtt=60
+  [ -z "$bw" ] && bw=500
+
+  bbr_backup_local
+
+  # 探测并回退可用的 CCA / qdisc
+  [ -z "$cca" ] && cca=bbr
+  modprobe -q "tcp_$cca" 2>/dev/null || true
+  modprobe -q tcp_bbr 2>/dev/null || true
+  local avail; avail=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null)
+  if [[ " $avail " != *" $cca "* ]]; then
+    if [[ " $avail " == *" bbr "* ]]; then
+      [ $temp = 0 ] && warn "内核不支持拥塞算法 $cca，已自动切换为 bbr"
+      cca=bbr
+    else
+      [ $temp = 0 ] && warn "内核不支持 BBR（当前 $(uname -r)，需内核 ≥ 4.9），将保留 cubic 并仅优化缓冲区参数"
+      cca=cubic
+    fi
+  fi
+  if [ -z "$qdisc" ]; then
+    case $prof in cake) qdisc=cake ;; fq_codel) qdisc=fq_codel ;; *) qdisc=fq ;; esac
+  fi
+  if ! bbr_qdisc_ok "$qdisc"; then
+    if [ "$qdisc" = cake ] && bbr_qdisc_ok fq_codel; then
+      [ $temp = 0 ] && warn "内核不支持 sch_cake，已自动降级为 fq_codel"
+      qdisc=fq_codel
+    elif bbr_qdisc_ok fq; then
+      [ $temp = 0 ] && warn "内核不支持队列算法 $qdisc，已自动降级为 fq"
+      qdisc=fq
+    else
+      qdisc=fq_codel
+    fi
+  fi
+
+  local mem cpus tmp
+  mem=$(awk '/^MemTotal/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 1024)
+  cpus=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+  tmp=$(mktemp)
+  bbr_calc_conf "$prof" "$mem" "$cpus" "$rtt" "$bw" "$cca" "$qdisc" > "$tmp"
+
+  if [ $temp = 1 ]; then
+    sysctl -q -e -p "$tmp" >/dev/null 2>&1
+    bbr_apply_qdisc_live "$qdisc"
+    rm -f "$tmp"
+  else
+    rm -f /etc/sysctl.d/99-wgrelay-bbr.conf
+    install -m 644 "$tmp" "$BBR_CONF"
+    rm -f "$tmp"
+    sysctl -q -e -p "$BBR_CONF" >/dev/null 2>&1
+    bbr_apply_qdisc_live "$qdisc"
+    local cur_cca cur_q nic nq bmb
+    cur_cca=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    cur_q=$(sysctl -n net.core.default_qdisc 2>/dev/null)
+    nic=$(bbr_default_nic); nq=""; [ -n "$nic" ] && has tc && nq=$(tc qdisc show dev "$nic" 2>/dev/null | awk 'NR==1{print $2}')
+    bmb=$(awk -F= '/^# buf_mb=/{print $2; exit}' "$BBR_CONF" 2>/dev/null)
+    ok "BBR 已应用：方案=${BLD}$prof${RST} · CCA=${GRN}$cur_cca($(bbr_detect_ver))${RST} · 队列=${CYN}${nq:-$cur_q}${RST} · 窗口=${bmb:-?}MB（RTT=${rtt}ms · 带宽=${bw}M · 内存=${mem}MB）"
+  fi
+}
+
+bbr_rollback_local() { # 一键恢复调优前的原始内核网络参数
+  need_root
+  rm -f /etc/sysctl.d/99-wgrelay-bbr.conf "$BBR_CONF"
+  if [ -f "$BBR_BAK" ]; then
+    sysctl -q -e -p "$BBR_BAK" >/dev/null 2>&1
+    local onic oq
+    onic=$(awk -F= '/^# orig_nic=/{print $2; exit}' "$BBR_BAK")
+    oq=$(awk -F= '/^# orig_qdisc=/{print $2; exit}' "$BBR_BAK")
+    if [ -n "$onic" ] && has tc; then
+      if [ -n "$oq" ] && [ "$oq" != noqueue ] && [ "$oq" != mq ]; then
+        tc qdisc replace dev "$onic" root "$oq" 2>/dev/null || tc qdisc del dev "$onic" root 2>/dev/null || true
+      else
+        tc qdisc del dev "$onic" root 2>/dev/null || true
+      fi
+    fi
+    rm -f "$BBR_BAK"
+    ok "已恢复原始内核网络参数（CCA=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null), 队列=$(sysctl -n net.core.default_qdisc 2>/dev/null)）"
+  else
+    sysctl --system >/dev/null 2>&1 || true
+    local nic; nic=$(bbr_default_nic)
+    [ -n "$nic" ] && has tc && tc qdisc del dev "$nic" root 2>/dev/null || true
+    ok "已清除 WireGuard-Relay BBR 配置并重载系统默认参数"
+  fi
+}
+
+bbr_reapply_qdisc_if_managed() { # 开机或规则重建时确保主网卡实时队列与 BBR 配置一致
+  [ -f "$BBR_CONF" ] || return 0
+  local q; q=$(awk -F= '/^# qdisc=/{print $2; exit}' "$BBR_CONF" 2>/dev/null)
+  [ -n "$q" ] && bbr_apply_qdisc_live "$q"
+}
+
+bbr_bench_srv_local() { # bbr_bench_srv_local <port> <token> [timeout] —— 节点间双向测速临时服务端
+  need_root
+  local port=${1:-$BBR_BENCH_PORT} tok=${2:-} tout=${3:-180}
+  [ -n "$tok" ] || die "缺少测速 token"
+  need_cmds python3:python3 || die "需要 python3 运行内置测速服务"
+  _bbr_srv_cleanup() {
+    while iptables -w -D INPUT -p tcp --dport "$port" -m comment --comment wgr-bbr-bench -j ACCEPT 2>/dev/null; do :; done
+    if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
+      firewall-cmd -q --remove-port="$port/tcp" 2>/dev/null || true
+    fi
+  }
+  trap _bbr_srv_cleanup EXIT INT TERM
+  iptables -w -C INPUT -p tcp --dport "$port" -m comment --comment wgr-bbr-bench -j ACCEPT 2>/dev/null \
+    || iptables -w -I INPUT 1 -p tcp --dport "$port" -m comment --comment wgr-bbr-bench -j ACCEPT 2>/dev/null || true
+  if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
+    firewall-cmd -q --add-port="$port/tcp" 2>/dev/null || true
+  fi
+  python3 - "$port" "$tok" "$tout" <<'PY'
+import socket, socketserver, sys, threading, time
+PORT, TOK, TOUT = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+CHUNK = b'W' * 131072
+class H(socketserver.BaseRequestHandler):
+    def handle(self):
+        c = self.request; c.settimeout(15)
+        buf = b''
+        while b'\n' not in buf and len(buf) < 256:
+            d = c.recv(256)
+            if not d: return
+            buf += d
+        line, rest = buf.split(b'\n', 1)
+        parts = line.decode('latin1').strip().split()
+        if len(parts) < 2 or parts[1] != TOK: return
+        cmd = parts[0]
+        if cmd == 'PING':
+            c.sendall(b'PONG\n')
+        elif cmd == 'UP':
+            total = len(rest)
+            while True:
+                try: d = c.recv(131072)
+                except OSError: break
+                if not d: break
+                total += len(d)
+            try: c.sendall(f'OK {total}\n'.encode())
+            except OSError: pass
+        elif cmd == 'DN':
+            secs = min(max(float(parts[2]) if len(parts) > 2 else 4.0, 1.0), 20.0)
+            end = time.monotonic() + secs
+            try:
+                while time.monotonic() < end:
+                    c.sendall(CHUNK)
+            except OSError: pass
+class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True; allow_reuse_address = True
+srv = S(('0.0.0.0', PORT), H)
+t = threading.Timer(TOUT, srv.shutdown); t.daemon = True; t.start()
+print('READY', flush=True)
+try: srv.serve_forever()
+finally: srv.server_close()
+PY
+}
+
+bbr_bench_cli_local() { # bbr_bench_cli_local <host> <port> <token> [secs] [streams] -> BENCH_OK up dn rtt retrans
+  local host=$1 port=${2:-$BBR_BENCH_PORT} tok=${3:-} secs=${4:-4} streams=${5:-4}
+  has python3 || { echo "BENCH_ERR 缺少python3"; return 1; }
+  python3 - "$host" "$port" "$tok" "$secs" "$streams" <<'PY'
+import socket, sys, threading, time
+HOST, PORT, TOK, SECS, N = sys.argv[1], int(sys.argv[2]), sys.argv[3], float(sys.argv[4]), int(sys.argv[5])
+CHUNK = b'W' * 131072
+def get_retrans():
+    try:
+        lines = open('/proc/net/snmp').read().splitlines()
+        for i in range(0, len(lines) - 1):
+            if lines[i].startswith('Tcp:') and lines[i+1].startswith('Tcp:'):
+                ks = lines[i].split(); vs = lines[i+1].split()
+                if 'RetransSegs' in ks: return int(vs[ks.index('RetransSegs')])
+    except Exception: pass
+    return 0
+rtts = []
+for _ in range(3):
+    try:
+        t0 = time.monotonic()
+        s = socket.create_connection((HOST, PORT), 5)
+        s.settimeout(5)
+        s.sendall(f'PING {TOK}\n'.encode())
+        r = s.recv(16); s.close()
+        if b'PONG' in r: rtts.append((time.monotonic() - t0) * 1000.0)
+    except OSError as e:
+        print(f'BENCH_ERR 无法连接测速端({e})'); sys.exit(1)
+if not rtts:
+    print('BENCH_ERR 测速端鉴权失败'); sys.exit(1)
+rtt = sorted(rtts)[len(rtts) // 2]
+
+ret0 = get_retrans()
+# 上行测试（本机 -> 对端）
+up_bytes = [0] * N
+def run_up(idx):
+    try:
+        s = socket.create_connection((HOST, PORT), 5)
+        s.settimeout(SECS + 5)
+        s.sendall(f'UP {TOK}\n'.encode())
+        end = time.monotonic() + SECS; sent = 0
+        while time.monotonic() < end:
+            s.sendall(CHUNK); sent += len(CHUNK)
+        s.shutdown(socket.SHUT_WR)
+        try:
+            resp = s.recv(64).decode('latin1').strip().split()
+            if len(resp) >= 2 and resp[0] == 'OK': sent = int(resp[1])
+        except OSError: pass
+        s.close(); up_bytes[idx] = sent
+    except OSError: pass
+t0 = time.monotonic()
+ts = [threading.Thread(target=run_up, args=(i,)) for i in range(N)]
+for t in ts: t.start()
+for t in ts: t.join()
+dt_up = max(time.monotonic() - t0, 0.2)
+up_mbps = (sum(up_bytes) * 8.0) / (dt_up * 1e6)
+
+time.sleep(0.3)
+# 下行测试（对端 -> 本机）
+dn_bytes = [0] * N
+def run_dn(idx):
+    try:
+        s = socket.create_connection((HOST, PORT), 5)
+        s.settimeout(SECS + 5)
+        s.sendall(f'DN {TOK} {SECS}\n'.encode())
+        got = 0
+        while True:
+            d = s.recv(131072)
+            if not d: break
+            got += len(d)
+        s.close(); dn_bytes[idx] = got
+    except OSError: pass
+t0 = time.monotonic()
+ts = [threading.Thread(target=run_dn, args=(i,)) for i in range(N)]
+for t in ts: t.start()
+for t in ts: t.join()
+dt_dn = max(time.monotonic() - t0, 0.2)
+dn_mbps = (sum(dn_bytes) * 8.0) / (dt_dn * 1e6)
+ret_delta = max(get_retrans() - ret0, 0)
+if up_mbps <= 0 and dn_mbps <= 0:
+    print('BENCH_ERR 测速吞吐为0'); sys.exit(1)
+print(f'BENCH_OK {up_mbps:.2f} {dn_mbps:.2f} {rtt:.1f} {ret_delta}')
+PY
+}
+
+bbr_bench_pub_local() { # bbr_bench_pub_local [secs] [dn_url] [up_url] —— 单机公网双向测速（无需第二台机器）
+  local secs=${1:-6} dn_url=${2:-https://speed.cloudflare.com/__down?bytes=67108864} up_url=${3:-https://speed.cloudflare.com/__up}
+  has curl || { echo "BENCH_ERR 缺少curl"; return 1; }
+  local ret0=0 ret1=0 rtt up_mbps dn_mbps tmp_dn tmp_up
+  ret0=$(awk '/^Tcp:/{if(!h){for(i=1;i<=NF;i++)if($i=="RetransSegs")c=i;h=1}else if(c){print $c;exit}}' /proc/net/snmp 2>/dev/null || echo 0)
+  tmp_dn=$(mktemp); tmp_up=$(mktemp)
+  # 双流并行下行测速
+  ( curl -4 -sS -o /dev/null --connect-timeout 5 --max-time "$secs" -w '%{speed_download} %{time_connect}\n' "$dn_url" 2>/dev/null > "$tmp_dn.1" ) &
+  ( curl -4 -sS -o /dev/null --connect-timeout 5 --max-time "$secs" -w '%{speed_download} %{time_connect}\n' "$dn_url" 2>/dev/null > "$tmp_dn.2" ) &
+  wait
+  dn_mbps=$(awk '{s+=$1} END{printf "%.2f", (s*8)/1000000}' "$tmp_dn.1" "$tmp_dn.2" 2>/dev/null)
+  rtt=$(awk '$2>0{s+=$2;n++} END{if(n>0)printf "%.1f", (s/n)*1000; else print "0.0"}' "$tmp_dn.1" "$tmp_dn.2" 2>/dev/null)
+  sleep 0.3
+  # 双流并行上行测速（每流最多 20MB，受 secs 限制）
+  ( dd if=/dev/zero bs=1M count=20 2>/dev/null | curl -4 -sS -o /dev/null --connect-timeout 5 --max-time "$secs" -X POST --data-binary @- -w '%{speed_upload}\n' "$up_url" 2>/dev/null > "$tmp_up.1" ) &
+  ( dd if=/dev/zero bs=1M count=20 2>/dev/null | curl -4 -sS -o /dev/null --connect-timeout 5 --max-time "$secs" -X POST --data-binary @- -w '%{speed_upload}\n' "$up_url" 2>/dev/null > "$tmp_up.2" ) &
+  wait
+  up_mbps=$(awk '{s+=$1} END{printf "%.2f", (s*8)/1000000}' "$tmp_up.1" "$tmp_up.2" 2>/dev/null)
+  rm -f "$tmp_dn" "$tmp_dn.1" "$tmp_dn.2" "$tmp_up" "$tmp_up.1" "$tmp_up.2"
+  ret1=$(awk '/^Tcp:/{if(!h){for(i=1;i<=NF;i++)if($i=="RetransSegs")c=i;h=1}else if(c){print $c;exit}}' /proc/net/snmp 2>/dev/null || echo 0)
+  local ret_delta=$(( ${ret1:-0} - ${ret0:-0} )); [ $ret_delta -lt 0 ] && ret_delta=0
+  if awk -v u="${up_mbps:-0}" -v d="${dn_mbps:-0}" 'BEGIN{exit !(u<=0 && d<=0)}'; then
+    echo "BENCH_ERR 公网测速失败（请检查出网连通性或改用节点间测速）"; return 1
+  fi
+  printf 'BENCH_OK %s %s %s %s\n' "${up_mbps:-0.00}" "${dn_mbps:-0.00}" "${rtt:-0.0}" "$ret_delta"
+}
+
+bbr_score() { # bbr_score up_mbps dn_mbps retrans [secs] -> 综合评分（兼顾上下行均衡与低重传）
+  awk -v up="${1:-0}" -v dn="${2:-0}" -v ret="${3:-0}" -v secs="${4:-4}" 'BEGIN{
+    tot = up + dn
+    mn = (up < dn) ? up : dn
+    eff = 0.7 * tot + 0.6 * mn
+    mb = (tot * secs) / 8.0; if (mb < 1) mb = 1
+    r100 = (ret * 100.0) / mb
+    pen = 1.0 / (1.0 + r100 * 0.005)
+    if (pen < 0.85) pen = 0.85
+    printf "%.1f", eff * pen
+  }'
+}
+
+BBR_CMD="$BIN _bbr_apply auto"
 
 self_install() {
   [ "$(readlink -f "$0" 2>/dev/null)" = "$BIN" ] && return 0
@@ -1080,7 +1600,7 @@ self_install() {
 # ============================================================
 #  控制端：拓扑数据模型
 # ============================================================
-NODE_KEYS="N_NAME N_ID N_MODE N_SSH_HOST N_SSH_PORT N_SSH_USER N_PUB N_WG N_WG_PORT N_WG_PRIV N_WG_PUB N_MTU N_EXIT_WG N_EXIT_WG_PORT N_EXIT_WG_PRIV N_EXIT_WG_PUB N_EXIT_SS N_SS_PORT N_SS_METHOD N_SS_KEY N_EXIT_SNELL N_SNELL_PORT N_SNELL_VER N_SNELL_PSK N_SNELL_OBFS N_SNELL_OBFS_HOST N_SNELL_MODE N_PROBE_PRIV N_PROBE_PUB N_AGENT_KEY N_LAN N_RELAY_VIA N_RELAY_HOST N_RELAY_PORT N_SSH_JUMP"
+NODE_KEYS="N_NAME N_ID N_MODE N_SSH_HOST N_SSH_PORT N_SSH_USER N_PUB N_WG N_WG_PORT N_WG_PRIV N_WG_PUB N_MTU N_EXIT_WG N_EXIT_WG_PORT N_EXIT_WG_PRIV N_EXIT_WG_PUB N_EXIT_SS N_SS_PORT N_SS_METHOD N_SS_KEY N_EXIT_SNELL N_SNELL_PORT N_SNELL_VER N_SNELL_PSK N_SNELL_OBFS N_SNELL_OBFS_HOST N_SNELL_MODE N_BBR_PROFILE N_BBR_RTT N_BBR_BW N_BBR_CCA N_BBR_QDISC N_PROBE_PRIV N_PROBE_PUB N_AGENT_KEY N_LAN N_RELAY_VIA N_RELAY_HOST N_RELAY_PORT N_SSH_JUMP"
 CHAIN_KEYS="C_NAME C_LABEL C_NODES C_HOPS C_PORT C_SVC C_ENTRY_ADDR C_MTU C_DNS C_SNELL_REUSE C_SNELL_TFO"
 CLIENT_KEYS="K_NAME K_IP K_PRIV K_PUB K_PSK"
 
@@ -1439,6 +1959,18 @@ EOF
         [ "${NV[$X.N_SNELL_OBFS]:-off}" = http ] && echo "obfs = http"
       fi
     } > "$out/snell.conf"
+  fi
+  # BBR 智能调优配置（持久化到节点，被控端/手动节点自动同步生效）
+  if [ "${NV[$X.N_BBR_PROFILE]}" = rollback ]; then
+    : > "$out/bbr.rollback"
+  elif [ -n "${NV[$X.N_BBR_PROFILE]}" ]; then
+    {
+      echo "BBR_PROFILE='${NV[$X.N_BBR_PROFILE]}'"
+      echo "BBR_RTT='${NV[$X.N_BBR_RTT]:-60}'"
+      echo "BBR_BW='${NV[$X.N_BBR_BW]:-500}'"
+      echo "BBR_CCA='${NV[$X.N_BBR_CCA]:-bbr}'"
+      echo "BBR_QDISC='${NV[$X.N_BBR_QDISC]:-}'"
+    } > "$out/bbr.env"
   fi
   fw_ports "$X" > "$out/ports"
   [ -s "$out/ports" ] || rm -f "$out/ports"
@@ -3425,6 +3957,7 @@ parse_status() {
         FWD)    S[$n.fwd.$a]="$b $c" ;;
         PING)   S[$n.ping.$a]=$b ;;
         FWDON)  S[$n.fwdon]=$a ;;
+        BBR)    S[$n.bbr.cca]=$a; S[$n.bbr.qdisc]=$b; S[$n.bbr.prof]=$c; S[$n.bbr.ver]=$e; S[$n.bbr.kern]=$f; S[$n.bbr.hw]=$g ;;
         AGENT)  S[$n.agent]="$a $b $c" ;;
         STALE)  S[$n.stale]=$a ;;
         NEVER)  S[$n.never]=1 ;;
@@ -3636,12 +4169,699 @@ dashboard() { # dashboard [刷新秒数] [once]
 }
 
 # ============================================================
+#  控制端：BBR 智能调优（内核诊断 · BDP 自计算 · 多方案实测择优）
+# ============================================================
+bbr_ensure_node_bin() { # 确保 SSH 远程节点拥有当前版本的 wgr（以便执行 _bbr_* 子命令）
+  local n=$1
+  [ "${NV[$n.N_MODE]}" = ssh ] || return 0
+  [ -f "$BIN" ] || self_install || return 1
+  if [ "$(rsh "$n" "$BIN version 2>/dev/null" </dev/null 2>/dev/null)" != "WireGuard-Relay v$VERSION" ]; then
+    info "同步新版脚本到 $n..."
+    rsh "$n" "mkdir -p /usr/local/bin && cat > $BIN.new && chmod 755 $BIN.new && mv -f $BIN.new $BIN" < "$BIN" || return 1
+  fi
+}
+
+bbr_node_probe() { # bbr_node_probe 节点 -> 输出 KEY=VALUE（仅 local/ssh 可实时探测）
+  local n=$1
+  case ${NV[$n.N_MODE]} in
+    local) bbr_probe_local ;;
+    ssh)   bbr_ensure_node_bin "$n" >/dev/null 2>&1 || return 1
+           rsh "$n" "$BIN _bbr_info" </dev/null 2>/dev/null ;;
+    *)     return 1 ;;
+  esac
+}
+
+bbr_parse_probe() { # bbr_parse_probe 文本 -> 填充关联数组 BP[]
+  BP=()
+  local line k v
+  while IFS= read -r line; do
+    [[ $line == *=* ]] || continue
+    k=${line%%=*}; v=${line#*=}
+    BP[$k]=$v
+  done <<<"$1"
+}
+
+bbr_guess_rtt() { # bbr_guess_rtt 节点 -> 估算该节点典型链路 RTT (ms)
+  local n=$1 r="" c ns hs j b tgt ip
+  # 优先使用已配置的 RTT
+  [ -n "${NV[$n.N_BBR_RTT]}" ] && { echo "${NV[$n.N_BBR_RTT]}"; return; }
+  # 其次从链路中找一个相邻节点实测 ping
+  for c in "${CHAINS[@]}"; do
+    [ -n "${CHAIN_ERR[$c]}" ] && continue
+    read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
+    for ((j = 0; j < ${#hs[@]}; j++)); do
+      b=""
+      [ "${ns[j]}" = "$n" ] && b=${ns[j+1]}
+      [ "${ns[j+1]}" = "$n" ] && b=${ns[j]}
+      [ -n "$b" ] || continue
+      if [ "${hs[j]}" = wg ]; then tgt=$(bb_ip "$b")
+      elif [ "${hs[j]}" = direct-lan ] && [ -n "${NV[$b.N_LAN]}" ]; then tgt=${NV[$b.N_LAN]}
+      else tgt=${NV[$b.N_PUB]}; fi
+      [ -n "$tgt" ] || continue
+      if [ "${NV[$n.N_MODE]}" = local ]; then
+        r=$(ping -c 3 -i 0.2 -W 1 -q "$tgt" 2>/dev/null | awk -F'/' '/^rtt|^round-trip/{printf "%.0f", $5}')
+      elif [ "${NV[$n.N_MODE]}" = ssh ]; then
+        r=$(rsh "$n" "ping -c 3 -i 0.2 -W 1 -q '$tgt' 2>/dev/null | awk -F'/' '/^rtt|^round-trip/{printf \"%.0f\", \$5}'" </dev/null 2>/dev/null)
+      fi
+      [[ $r =~ ^[0-9]+$ ]] && [ "$r" -gt 0 ] && { echo "$r"; return; }
+    done
+  done
+  echo 60
+}
+
+bbr_node_apply() { # bbr_node_apply 节点 方案 [rtt] [bw] [cca] [qdisc] [--nowait]
+  local n=$1 prof=${2:-auto} rtt=${3:-} bw=${4:-500} cca=${5:-bbr} qdisc=${6:-} nowait=0
+  [ "${7:-}" = --nowait ] && nowait=1
+  [ -z "$rtt" ] && rtt=$(bbr_guess_rtt "$n")
+  node_load "$n"
+  N_BBR_PROFILE=$prof; N_BBR_RTT=$rtt; N_BBR_BW=$bw; N_BBR_CCA=$cca; N_BBR_QDISC=$qdisc
+  node_save
+  NV[$n.N_BBR_PROFILE]=$prof; NV[$n.N_BBR_RTT]=$rtt; NV[$n.N_BBR_BW]=$bw; NV[$n.N_BBR_CCA]=$cca; NV[$n.N_BBR_QDISC]=$qdisc
+  printf '%s ' "${BLD}$n:${RST}"
+  case ${NV[$n.N_MODE]} in
+    local)
+      bbr_apply_local "$prof" "$rtt" "$bw" "$cca" "$qdisc"
+      if [ -f "$CTL/state/$n.hash" ]; then
+        local tmp; tmp=$(mktemp -d); compile_node "$n" "$tmp/b"; cp -f "$tmp/b/bbr.env" "$NODE_DIR/bbr.env" 2>/dev/null
+        bundle_hash "$tmp/b" > "$CTL/state/$n.hash"; rm -rf "$tmp"
+      fi ;;
+    ssh)
+      if bbr_ensure_node_bin "$n"; then
+        rsh "$n" "$BIN _bbr_apply $(printf '%q ' "$prof" "$rtt" "$bw" "$cca" "$qdisc")" </dev/null || { err "$n 应用 BBR 失败"; return 1; }
+      else
+        err "无法 SSH 连接到 $n"; return 1
+      fi ;;
+    agent)
+      echo
+      if server_ensure; then
+        agent_publish "$n"
+        ok "已发布 $n 的 BBR 调优配置（方案=$prof），被控端将在 30 秒内自动同步应用"
+        [ $nowait = 0 ] && agent_wait "$n"
+      fi ;;
+    manual)
+      echo
+      warn "$n 为手动节点：已保存配置，请在该机执行以下命令立即生效（下次导入配置包也会自动应用）："
+      printf '  %s\n' "${GRN}$BIN _bbr_apply $prof $rtt $bw $cca${qdisc:+ $qdisc}${RST}" ;;
+  esac
+}
+
+bbr_node_rollback() { # bbr_node_rollback 节点 [--nowait]
+  local n=$1 nowait=0; [ "${2:-}" = --nowait ] && nowait=1
+  node_load "$n"
+  printf '%s ' "${BLD}$n:${RST}"
+  case ${NV[$n.N_MODE]} in
+    local)
+      bbr_rollback_local
+      N_BBR_PROFILE=""; N_BBR_RTT=""; N_BBR_BW=""; N_BBR_CCA=""; N_BBR_QDISC=""; node_save
+      rm -f "$NODE_DIR/bbr.env" "$NODE_DIR/bbr.rollback" ;;
+    ssh)
+      if bbr_ensure_node_bin "$n" && rsh "$n" "$BIN _bbr_rollback" </dev/null; then
+        N_BBR_PROFILE=""; N_BBR_RTT=""; N_BBR_BW=""; N_BBR_CCA=""; N_BBR_QDISC=""; node_save
+      else
+        err "$n 回滚失败"; return 1
+      fi ;;
+    agent)
+      echo
+      N_BBR_PROFILE="rollback"; N_BBR_RTT=""; N_BBR_BW=""; N_BBR_CCA=""; N_BBR_QDISC=""; node_save
+      NV[$n.N_BBR_PROFILE]=rollback
+      if server_ensure; then
+        agent_publish "$n"
+        ok "已向被控端 $n 下发 BBR 回滚指令，将在 30 秒内恢复原始参数"
+        [ $nowait = 0 ] && agent_wait "$n"
+      fi ;;
+    manual)
+      echo
+      N_BBR_PROFILE=""; N_BBR_RTT=""; N_BBR_BW=""; N_BBR_CCA=""; N_BBR_QDISC=""; node_save
+      warn "$n 为手动节点，请在该机执行：${GRN}$BIN _bbr_rollback${RST}" ;;
+  esac
+  load_all
+}
+
+bbr_show_diag_pretty() { # bbr_show_diag_pretty 标题 探测文本
+  local label=$1 raw=$2
+  declare -A BP
+  bbr_parse_probe "$raw"
+  title "BBR 与内核网络诊断：$label"
+  local rmb=$(( ${BP[RMEM_MAX]:-0} / 1048576 )) wmb=$(( ${BP[WMEM_MAX]:-0} / 1048576 ))
+  printf '  %-16s %s\n' "内核版本:" "${BP[KERNEL]:-?}  (${BP[MEM_MB]:-?} MB 内存 · ${BP[CPUS]:-?} 核 CPU · 主网卡 ${BP[NIC]:-?})"
+  printf '  %-16s %s\n' "拥塞控制:" "${GRN}${BP[CCA]:-?}${RST} (BBR 版本: ${BLD}${BP[BBR_VER]:-none}${RST})   可用算法: ${DIM}${BP[AVAIL_CCA]:-?}${RST}"
+  printf '  %-16s %s\n' "队列调度:" "默认=${CYN}${BP[DEF_QDISC]:-?}${RST}   网卡实时=${CYN}${BP[NIC_QDISC]:-?}${RST}   支持: ${DIM}${BP[AVAIL_QDISC]:-?}${RST}"
+  printf '  %-16s %s\n' "最大缓冲区:" "rmem_max=${rmb}MB  wmem_max=${wmb}MB"
+  printf '  %-16s %s\n' "TCP 缓冲:" "tcp_rmem=[${BP[TCP_RMEM]:-?}]"
+  printf '  %-16s %s\n' "" "tcp_wmem=[${BP[TCP_WMEM]:-?}]"
+  printf '  %-16s %s\n' "关键参数:" "notsent_lowat=${BP[NOTSENT]:-?}  adv_win_scale=${BP[ADV_WIN]:-?}  slow_start_after_idle=${BP[SLOW_START]:-?}"
+  printf '  %-16s %s\n' "" "mtu_probing=${BP[MTU_PROBE]:-?}  tfo=${BP[TFO]:-?}  backlog=${BP[BACKLOG]:-?}  ecn=${BP[ECN]:-?}"
+  printf '  %-16s %s\n' "WGR 调优方案:" "${BLD}${BP[PROFILE]:-none}${RST}   原始参数备份: $([ "${BP[HAS_BACKUP]:-0}" = 1 ] && echo "${GRN}已备份（可一键回滚）${RST}" || echo "${DIM}无${RST}")"
+  echo
+  local tips=()
+  [[ "${BP[CCA]:-}" != bbr* ]] && tips+=("当前未启用 BBR（正在使用 ${BP[CCA]:-?}），建议执行智能调优或实测择优")
+  [ "${BP[NIC_QDISC]:--}" != - ] && [ "${BP[NIC_QDISC]}" != "${BP[DEF_QDISC]}" ] && [[ "${BP[NIC_QDISC]}" != cake* ]] && tips+=("主网卡实时队列（${BP[NIC_QDISC]}）与默认队列（${BP[DEF_QDISC]}）不一致，重新应用 BBR 即可无需重启立即生效")
+  [ "$rmb" -lt 8 ] && tips+=("rmem_max 仅 ${rmb}MB，高延迟跨境链路单线程速率会受窗口限制，建议调优")
+  [ "${BP[SLOW_START]:-1}" = 1 ] && tips+=("tcp_slow_start_after_idle=1，代理复用连接空闲后会重置拥塞窗口，建议设为 0")
+  if [ ${#tips[@]} -eq 0 ]; then
+    ok "内核网络栈参数健康（可通过「全自动智能调试」进一步实测优选最佳上下行组合）"
+  else
+    echo "  ${BLD}${YLW}优化建议：${RST}"
+    local i=1 t; for t in "${tips[@]}"; do printf '   %s %s\n' "${YLW}$i.${RST}" "$t"; i=$((i + 1)); done
+  fi
+}
+
+bbr_pick_peer_ips() { # bbr_pick_peer_ips 客户端节点 服务端节点 -> 按优先级输出可达目标 IP 列表
+  local a=$1 b=$2 ips=()
+  # 1) 同内网/IX 关联优先走内网 IP
+  if [ -n "${NV[$b.N_LAN]}" ] && { [ -n "${NV[$a.N_LAN]}" ] || [ "${NV[$b.N_RELAY_VIA]}" = "$a" ] || [ "${NV[$a.N_RELAY_VIA]}" = "$b" ] || [ "${NV[$b.N_SSH_JUMP]}" = "$a" ] || [ "${NV[$a.N_SSH_JUMP]}" = "$b" ]; }; then
+    ips+=("${NV[$b.N_LAN]}")
+  fi
+  # 2) 公网地址（实测真实公网物理链路）
+  [ -n "${NV[$b.N_PUB]}" ] && ips+=("${NV[$b.N_PUB]}")
+  # 3) WireGuard 骨干隧道内网（免开额外云防火墙端口）
+  [ "${NV[$a.N_WG]}" = 1 ] && [ "${NV[$b.N_WG]}" = 1 ] && ips+=("$(bb_ip "$b")")
+  printf '%s\n' "${ips[@]}" | awk 'NF && !x[$0]++'
+}
+
+bbr_bench_run_on() { # bbr_bench_run_on 节点 模式(peer|public) host port tok secs streams [dn_url] [up_url]
+  local n=$1 mode=$2 host=$3 port=$4 tok=$5 secs=$6 streams=$7 dn_url=${8:-} up_url=${9:-}
+  if [ "$mode" = peer ]; then
+    if [ "${NV[$n.N_MODE]}" = local ]; then
+      bbr_bench_cli_local "$host" "$port" "$tok" "$secs" "$streams"
+    else
+      rsh "$n" "$BIN _bbr_bench_cli $(printf '%q ' "$host" "$port" "$tok" "$secs" "$streams")" </dev/null 2>/dev/null
+    fi
+  else
+    if [ "${NV[$n.N_MODE]}" = local ]; then
+      bbr_bench_pub_local "$secs" "$dn_url" "$up_url"
+    else
+      rsh "$n" "$BIN _bbr_bench_pub $(printf '%q ' "$secs" "$dn_url" "$up_url")" </dev/null 2>/dev/null
+    fi
+  fi
+}
+
+bbr_temp_apply_on() { # bbr_temp_apply_on 节点 方案 rtt bw cca qdisc
+  local n=$1 prof=$2 rtt=$3 bw=$4 cca=$5 qdisc=$6
+  if [ "${NV[$n.N_MODE]}" = local ]; then
+    bbr_apply_local "$prof" "$rtt" "$bw" "$cca" "$qdisc" --temp
+  else
+    rsh "$n" "$BIN _bbr_apply $(printf '%q ' "$prof" "$rtt" "$bw" "$cca" "$qdisc") --temp" </dev/null >/dev/null 2>&1
+  fi
+}
+
+bbr_restore_pre_bench() { # 若测速中断或最优为 baseline，恢复调优前原状态
+  local n=$1 prev_prof=$2 prev_rtt=$3 prev_bw=$4 prev_cca=$5 prev_qd=$6
+  if [ -n "$prev_prof" ] && [ "$prev_prof" != none ] && [ "$prev_prof" != rollback ]; then
+    bbr_temp_apply_on "$n" "$prev_prof" "${prev_rtt:-60}" "${prev_bw:-500}" "${prev_cca:-bbr}" "${prev_qd:-}"
+  else
+    if [ "${NV[$n.N_MODE]}" = local ]; then bbr_rollback_local >/dev/null 2>&1
+    elif [ "${NV[$n.N_MODE]}" = ssh ]; then rsh "$n" "$BIN _bbr_rollback" </dev/null >/dev/null 2>&1
+    fi
+  fi
+}
+
+bbr_bench_auto() { # bbr_bench_auto 节点 [peer节点|--public] [secs] [streams] [bw_hint]
+  local n=$1 peer=${2:---public} secs=${3:-4} streams=${4:-4} bw=${5:-500}
+  local mode=public
+  [ "$peer" != --public ] && [ -n "$peer" ] && mode=peer
+
+  case ${NV[$n.N_MODE]} in
+    local|ssh) ;;
+    *) warn "节点 $n 为 $(mode_label "${NV[$n.N_MODE]}") 模式，控制端无法实时驱动多方案测速。"
+       info "你可以直接登录 $n 运行：${GRN}wgr bbr bench --public${RST}（本机独立实测择优），或在本菜单使用「2) 一键智能自适应调优」下发。"
+       return 1 ;;
+  esac
+
+  title "BBR 全自动智能调试并择优：$n $([ "$mode" = peer ] && echo "(对端 $peer)" || echo "(公网测速)")"
+  info "正在探测 $n 的内核、内存、拥塞算法与队列能力..."
+  local raw; raw=$(bbr_node_probe "$n") || { err "无法探测 $n（请检查 SSH 连接）"; return 1; }
+  declare -A BP; bbr_parse_probe "$raw"
+  printf '  内核: %s  内存: %sMB  CPU: %s核  BBR: %s  支持队列: %s\n' \
+    "${BP[KERNEL]}" "${BP[MEM_MB]}" "${BP[CPUS]}" "${BP[BBR_VER]}" "${BP[AVAIL_QDISC]}"
+
+  local srv_pid="" srv_host="" tok="" port=$BBR_BENCH_PORT
+  _bbr_stop_srv() {
+    if [ -n "${srv_pid:-}" ]; then kill "$srv_pid" 2>/dev/null || true; wait "$srv_pid" 2>/dev/null || true; srv_pid=""; fi
+    if [ "$mode" = peer ] && [ -n "${peer:-}" ] && [ -n "${tok:-}" ]; then
+      if [ "${NV[$peer.N_MODE]}" = ssh ]; then
+        rsh "$peer" "pkill -f ' $tok ' 2>/dev/null || true" </dev/null >/dev/null 2>&1 || true
+      fi
+    fi
+  }
+
+  # 若为节点间测速，在对端启动一次性鉴权测速服务并自动选择可达地址
+  if [ "$mode" = peer ]; then
+    case ${NV[$peer.N_MODE]} in
+      local|ssh) ;;
+      *) err "对端节点 $peer 必须为本机或 SSH 管理模式（当前为 $(mode_label "${NV[$peer.N_MODE]}")）"; return 1 ;;
+    esac
+    bbr_ensure_node_bin "$peer" || { err "无法同步脚本到对端 $peer"; return 1; }
+    bbr_ensure_node_bin "$n" || { err "无法同步脚本到 $n"; return 1; }
+    tok=$(gen_key)
+    local rdy; rdy=$(mktemp)
+    info "在对端 $peer 启动临时双向测速服务（TCP $port，测完自动关闭并清理规则）..."
+    if [ "${NV[$peer.N_MODE]}" = local ]; then
+      ( bbr_bench_srv_local "$port" "$tok" 240 > "$rdy" 2>&1 ) &
+      srv_pid=$!
+    else
+      ( rsh "$peer" "$BIN _bbr_bench_srv $port $tok 240" </dev/null > "$rdy" 2>&1 ) &
+      srv_pid=$!
+    fi
+    local wi
+    for wi in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+      grep -q READY "$rdy" 2>/dev/null && break
+      sleep 0.3
+    done
+    if ! grep -q READY "$rdy" 2>/dev/null; then
+      err "对端 $peer 测速服务启动失败（$(cat "$rdy" 2>/dev/null | head -n 2)）"
+      rm -f "$rdy"; _bbr_stop_srv; return 1
+    fi
+    rm -f "$rdy"
+
+    local cand_ip probe_res
+    for cand_ip in $(bbr_pick_peer_ips "$n" "$peer"); do
+      info "检测 $n → $peer ($cand_ip:$port) 连通性..."
+      if [ "${NV[$n.N_MODE]}" = local ]; then
+        probe_res=$(python3 -c "import socket,sys; s=socket.create_connection((sys.argv[1],int(sys.argv[2])),3); s.settimeout(3); s.sendall(f'PING {sys.argv[3]}\n'.encode()); print(s.recv(16).decode('latin1').strip()); s.close()" "$cand_ip" "$port" "$tok" 2>/dev/null)
+      else
+        probe_res=$(rsh "$n" "python3 -c \"import socket,sys; s=socket.create_connection((sys.argv[1],int(sys.argv[2])),3); s.settimeout(3); s.sendall(('PING '+sys.argv[3]+'\n').encode()); print(s.recv(16).decode('latin1').strip()); s.close()\" '$cand_ip' '$port' '$tok'" </dev/null 2>/dev/null)
+      fi
+      if [ "$probe_res" = PONG ]; then srv_host=$cand_ip; ok "测速通路就绪：$n ⇄ $peer ($srv_host:$port)"; break; fi
+    done
+    if [ -z "$srv_host" ]; then
+      _bbr_stop_srv
+      err "无法从 $n 连接到 $peer:$port（可能是云安全组拦截了临时端口 TCP $port）。"
+      info "解决办法：① 在 $peer 安全组临时放行 TCP $port；② 确保两机 WireGuard 骨干隧道已握手；③ 改用「公网测速」模式。"
+      return 1
+    fi
+  else
+    bbr_ensure_node_bin "$n" >/dev/null 2>&1 || true
+    [ "$secs" -lt 6 ] && secs=6
+  fi
+
+  # 构造候选调优方案列表：baseline + 支持的方案
+  local cands=("baseline|${BP[CCA]:-?}|${BP[NIC_QDISC]:-${BP[DEF_QDISC]:-?}}|调优前基准")
+  if [[ " ${BP[AVAIL_CCA]} " == *" bbr "* ]]; then
+    cands+=("balanced|bbr|fq|均衡低延迟(2xBDP)")
+    cands+=("highspeed|bbr|fq|高带宽大窗口(4xBDP)")
+    [[ " ${BP[AVAIL_QDISC]} " == *" fq_codel "* ]] && cands+=("fq_codel|bbr|fq_codel|低队列延迟")
+    [[ " ${BP[AVAIL_QDISC]} " == *" cake "* ]] && cands+=("cake|bbr|cake|CAKE抗抖动")
+  else
+    warn "$n 内核暂不支持 BBR，将在当前算法下对比缓冲与队列方案"
+    cands+=("balanced|${BP[CCA]:-cubic}|fq|均衡缓冲")
+    cands+=("highspeed|${BP[CCA]:-cubic}|fq|大窗口缓冲")
+  fi
+  [[ " ${BP[AVAIL_CCA]} " == *" bbr2 "* ]] && cands+=("highspeed|bbr2|fq|BBRv2大窗口")
+
+  local prev_prof=${NV[$n.N_BBR_PROFILE]:-${BP[PROFILE]:-}}
+  local prev_rtt=${NV[$n.N_BBR_RTT]:-60} prev_bw=${NV[$n.N_BBR_BW]:-500}
+  local prev_cca=${NV[$n.N_BBR_CCA]:-bbr} prev_qd=${NV[$n.N_BBR_QDISC]:-}
+
+  # 测速结果数组（支持 Ctrl-C 安全中断并恢复原参数）
+  trap '_bbr_stop_srv; bbr_restore_pre_bench "$n" "$prev_prof" "$prev_rtt" "$prev_bw" "$prev_cca" "$prev_qd"; trap - INT TERM; echo; warn "已中断测速并恢复原配置"; return 1' INT TERM
+  local res_rows=() best_score="-1" best_idx=-1 base_tot=0 meas_rtt=60
+  local idx=0 item prof cca qd desc bres st up dn rtt ret sc tot
+  echo
+  info "开始依次实测 ${#cands[@]} 套方案（每套双向各测 ${secs}s，请耐心等待）..."
+  for item in "${cands[@]}"; do
+    IFS='|' read -r prof cca qd desc <<<"$item"
+    printf '  ⏳ [%d/%d] 正在测试 %-10s (%s/%s · %s)...' "$((idx + 1))" "${#cands[@]}" "$prof" "$cca" "$qd" "$desc"
+    if [ "$prof" != baseline ]; then
+      bbr_temp_apply_on "$n" "$prof" "$meas_rtt" "$bw" "$cca" "$qd"
+      sleep 1
+    fi
+    bres=$(bbr_bench_run_on "$n" "$mode" "$srv_host" "$port" "$tok" "$secs" "$streams")
+    read -r st up dn rtt ret <<<"$bres"
+    if [ "$st" != BENCH_OK ]; then
+      printf '\r\033[K  %s [%d/%d] %-10s 失败：%s\n' "${RED}✗${RST}" "$((idx + 1))" "${#cands[@]}" "$prof" "${bres#BENCH_ERR }"
+      idx=$((idx + 1)); continue
+    fi
+    if [ "$prof" = baseline ]; then
+      local r_int=${rtt%.*}
+      [[ $r_int =~ ^[0-9]+$ ]] && [ "$r_int" -gt 0 ] && meas_rtt=$r_int
+      base_tot=$(awk -v u="$up" -v d="$dn" 'BEGIN{printf "%.2f", u+d}')
+    fi
+    tot=$(awk -v u="$up" -v d="$dn" 'BEGIN{printf "%.2f", u+d}')
+    sc=$(bbr_score "$up" "$dn" "$ret" "$secs")
+    res_rows+=("$idx|$prof|$cca|$qd|$desc|$up|$dn|$tot|$rtt|$ret|$sc")
+    printf '\r\033[K  %s [%d/%d] %-10s (%s/%s)  ↑ %7s Mbps  ↓ %7s Mbps  RTT %5sms  重传 %-4s  评分 %s\n' \
+      "${GRN}✓${RST}" "$((idx + 1))" "${#cands[@]}" "$prof" "$cca" "$qd" "$up" "$dn" "$rtt" "$ret" "$sc"
+    if awk -v a="$sc" -v b="$best_score" 'BEGIN{exit !(a > b)}'; then
+      best_score=$sc; best_idx=$idx
+    fi
+    idx=$((idx + 1))
+  done
+
+  _bbr_stop_srv
+  trap - INT TERM
+
+  if [ $best_idx -lt 0 ] || [ ${#res_rows[@]} -eq 0 ]; then
+    err "所有方案均测速失败，正在恢复 $n 原始状态..."
+    bbr_restore_pre_bench "$n" "$prev_prof" "$prev_rtt" "$prev_bw" "$prev_cca" "$prev_qd"
+    return 1
+  fi
+
+  # 输出完整对比表
+  echo; hr
+  printf '  %s%s%s%s%s%s%s%s\n' "$BLD" "$(pad 方案 12)" "$(pad 'CCA/队列' 15)" "$(pad '上行 ↑' 13)" "$(pad '下行 ↓' 13)" "$(pad '总吞吐' 13)" "$(pad 重传 7)" "综合评分$RST"
+  local w_prof="" w_cca="" w_qd="" w_tot="0" row r_i mark
+  for row in "${res_rows[@]}"; do
+    IFS='|' read -r r_i prof cca qd desc up dn tot rtt ret sc <<<"$row"
+    mark=""
+    if [ "$r_i" = "$best_idx" ]; then
+      mark=" ${GRN}${BLD}★ 最优${RST}"
+      w_prof=$prof; w_cca=$cca; w_qd=$qd; w_tot=$tot
+    fi
+    printf '  %s%s%s%s%s%s%s%s\n' \
+      "$(pad "$prof" 12)" "$(pad "$cca/$qd" 15)" \
+      "$(pad "${up} Mbps" 13)" "$(pad "${dn} Mbps" 13)" "$(pad "${tot} Mbps" 13)" \
+      "$(pad "$ret" 7)" "$sc" "$mark"
+  done
+  hr
+
+  local gain=""
+  if awk -v b="$base_tot" 'BEGIN{exit !(b > 0)}'; then
+    gain=$(awk -v w="$w_tot" -v b="$base_tot" 'BEGIN{printf "%+.1f%%", ((w-b)/b)*100}')
+  fi
+  if [ "$w_prof" = baseline ]; then
+    ok "当前配置（baseline）已是本次实测最优（总吞吐 ${w_tot} Mbps），保持原配置不变"
+    bbr_restore_pre_bench "$n" "$prev_prof" "$prev_rtt" "$prev_bw" "$prev_cca" "$prev_qd"
+  else
+    ok "最优方案：${BLD}$w_prof${RST}（$w_cca / $w_qd · 总吞吐 ${w_tot} Mbps${gain:+，较调优前 $gain} · 实测 RTT ${meas_rtt}ms）"
+    # 根据实测峰值动态调整带宽 BDP 估算值
+    local est_bw; est_bw=$(awk -v t="$w_tot" -v bh="$bw" 'BEGIN{v=int(t*1.2); if(v<bh)v=bh; if(v>10000)v=10000; print v}')
+    info "正在将最优方案持久化应用到 $n..."
+    bbr_node_apply "$n" "$w_prof" "$meas_rtt" "$est_bw" "$w_cca" "$w_qd"
+    if [ "$mode" = peer ] && [ -t 0 ] && yesno "是否也将此最优方案（$w_prof · $w_cca/$w_qd）同步应用到对端 $peer？（双向同调可进一步提升速度）" y; then
+      bbr_node_apply "$peer" "$w_prof" "$meas_rtt" "$est_bw" "$w_cca" "$w_qd"
+    fi
+  fi
+}
+
+bbr_autotune_local() { # 本机独立多方案公网测速并自动应用最优方案（供被控端/单机使用）
+  need_root
+  local secs=${1:-6} bw=${2:-500}
+  title "本机 BBR 全自动智能调试（公网双向实测择优）"
+  local raw; raw=$(bbr_probe_local)
+  declare -A BP; bbr_parse_probe "$raw"
+  printf '  内核: %s  内存: %sMB  CPU: %s核  BBR: %s  支持队列: %s\n' \
+    "${BP[KERNEL]}" "${BP[MEM_MB]}" "${BP[CPUS]}" "${BP[BBR_VER]}" "${BP[AVAIL_QDISC]}"
+  bbr_backup_local
+  local cands=("baseline|${BP[CCA]:-?}|${BP[NIC_QDISC]:-${BP[DEF_QDISC]:-?}}|调优前基准")
+  if [[ " ${BP[AVAIL_CCA]} " == *" bbr "* ]]; then
+    cands+=("balanced|bbr|fq|均衡低延迟")
+    cands+=("highspeed|bbr|fq|高带宽大窗口")
+    [[ " ${BP[AVAIL_QDISC]} " == *" fq_codel "* ]] && cands+=("fq_codel|bbr|fq_codel|低队列延迟")
+    [[ " ${BP[AVAIL_QDISC]} " == *" cake "* ]] && cands+=("cake|bbr|cake|CAKE抗抖动")
+  else
+    cands+=("balanced|${BP[CCA]:-cubic}|fq|均衡缓冲")
+    cands+=("highspeed|${BP[CCA]:-cubic}|fq|大窗口缓冲")
+  fi
+  local res_rows=() best_score="-1" best_idx=-1 meas_rtt=60 idx=0 item prof cca qd desc bres st up dn rtt ret sc tot
+  echo
+  for item in "${cands[@]}"; do
+    IFS='|' read -r prof cca qd desc <<<"$item"
+    printf '  ⏳ [%d/%d] 正在测试 %-10s (%s/%s)...' "$((idx + 1))" "${#cands[@]}" "$prof" "$cca" "$qd"
+    if [ "$prof" != baseline ]; then bbr_apply_local "$prof" "$meas_rtt" "$bw" "$cca" "$qd" --temp; sleep 1; fi
+    bres=$(bbr_bench_pub_local "$secs")
+    read -r st up dn rtt ret <<<"$bres"
+    if [ "$st" != BENCH_OK ]; then
+      printf '\r\033[K  %s [%d/%d] %-10s 失败：%s\n' "${RED}✗${RST}" "$((idx + 1))" "${#cands[@]}" "$prof" "${bres#BENCH_ERR }"
+      idx=$((idx + 1)); continue
+    fi
+    if [ "$prof" = baseline ]; then
+      local r_int=${rtt%.*}
+      [[ $r_int =~ ^[0-9]+$ ]] && [ "$r_int" -gt 0 ] && meas_rtt=$r_int
+    fi
+    tot=$(awk -v u="$up" -v d="$dn" 'BEGIN{printf "%.2f", u+d}')
+    sc=$(bbr_score "$up" "$dn" "$ret" "$secs")
+    res_rows+=("$idx|$prof|$cca|$qd|$up|$dn|$tot|$rtt|$ret|$sc")
+    printf '\r\033[K  %s [%d/%d] %-10s (%s/%s)  ↑ %7s Mbps  ↓ %7s Mbps  RTT %5sms  重传 %-4s  评分 %s\n' \
+      "${GRN}✓${RST}" "$((idx + 1))" "${#cands[@]}" "$prof" "$cca" "$qd" "$up" "$dn" "$rtt" "$ret" "$sc"
+    if awk -v a="$sc" -v b="$best_score" 'BEGIN{exit !(a > b)}'; then best_score=$sc; best_idx=$idx; fi
+    idx=$((idx + 1))
+  done
+  if [ $best_idx -lt 0 ]; then err "公网测速失败，未修改原配置"; return 1; fi
+  local row r_i w_prof="" w_cca="" w_qd=""
+  for row in "${res_rows[@]}"; do
+    IFS='|' read -r r_i prof cca qd up dn tot rtt ret sc <<<"$row"
+    [ "$r_i" = "$best_idx" ] && { w_prof=$prof; w_cca=$cca; w_qd=$qd; }
+  done
+  echo
+  if [ "$w_prof" = baseline ]; then
+    ok "当前原始配置已是最优，已保留"
+    if [ -f "$BBR_CONF" ]; then
+      sysctl -q -e -p "$BBR_CONF" >/dev/null 2>&1
+      bbr_reapply_qdisc_if_managed
+    else
+      bbr_rollback_local >/dev/null 2>&1 || true
+    fi
+  else
+    ok "已选出最优方案：$w_prof（$w_cca/$w_qd），正在持久化应用..."
+    bbr_apply_local "$w_prof" "$meas_rtt" "$bw" "$w_cca" "$w_qd"
+  fi
+}
+
+bbr_status_table() { # 打印全部节点的 BBR 状态总览
+  if [ ${#NODES[@]} -eq 0 ]; then echo "  ${DIM}（暂无节点）${RST}"; return; fi
+  local d; d=$(mktemp -d)
+  collect_status "$d"; parse_status "$d"; rm -rf "$d"
+  printf '  %s%s%s%s%s%s\n' "$BLD" "$(pad 节点 12)" "$(pad 内核 18)" "$(pad 'CCA / 队列' 19)" "$(pad '内存/核' 12)" "WGR 调优方案$RST"
+  local n cca qd ver kern hw prof cfg
+  for n in "${NODES[@]}"; do
+    if [ -n "${S[$n.ok]}" ]; then
+      cca=${S[$n.bbr.cca]:-?}; qd=${S[$n.bbr.qdisc]:-?}; ver=${S[$n.bbr.ver]:-}
+      kern=${S[$n.bbr.kern]:-?}; kern=${kern:0:16}
+      hw=${S[$n.bbr.hw]:-}
+      [ -n "$hw" ] && hw="${hw% *}M/${hw#* }c" || hw="-"
+      prof=${S[$n.bbr.prof]:-none}
+      local cca_s="$cca"; [ "$cca" = bbr ] && [ -n "$ver" ] && [ "$ver" != none ] && cca_s="bbr($ver)"
+      local cq="${cca_s}/${qd}"
+      [[ $cca == bbr* ]] && cq="${GRN}$cq${RST}" || cq="${YLW}$cq${RST}"
+      cfg=${NV[$n.N_BBR_PROFILE]:-}
+      local ps
+      if [ "$prof" != none ]; then
+        ps="${GRN}$prof${RST}"
+        [ -n "${NV[$n.N_BBR_RTT]}" ] && ps+=" ${DIM}(RTT ${NV[$n.N_BBR_RTT]}ms · ${NV[$n.N_BBR_BW]:-500}M)${RST}"
+      elif [ -n "$cfg" ] && [ "$cfg" != rollback ]; then
+        ps="${YLW}$cfg (待同步)${RST}"
+      else
+        ps="${DIM}未调优${RST}"
+      fi
+      printf '  %s%s%s%s%s\n' "$(pad "$n" 12)" "$(pad "$kern" 18)" "$(pad "$cq" 19)" "$(pad "$hw" 12)" "$ps"
+    else
+      local st_m="${DIM}离线/手动${RST}"
+      [ -n "${NV[$n.N_BBR_PROFILE]}" ] && [ "${NV[$n.N_BBR_PROFILE]}" != rollback ] && st_m+=" ${YLW}(配置: ${NV[$n.N_BBR_PROFILE]})${RST}"
+      printf '  %s%s\n' "$(pad "$n" 12)" "$st_m"
+    fi
+  done
+}
+
+bbr_bench_only_ui() { # 仅执行上下行吞吐实测（不改内核参数）
+  title "上下行吞吐实测（只测速，不修改内核参数）"
+  node_pick "选择测速节点（客户端）" || return
+  local a=$PICKED
+  if [ "${NV[$a.N_MODE]}" != local ] && [ "${NV[$a.N_MODE]}" != ssh ]; then
+    warn "$a 为 $(mode_label "${NV[$a.N_MODE]}") 模式，请登录 $a 执行：wgr _bbr_bench_pub 6"; return
+  fi
+  echo "  选择测速方式："
+  echo "   1) 节点间真实双向测速（推荐：测两台机器之间的真实上行与下行）"
+  echo "   2) 公网双向测速（Cloudflare 测速节点，测试出网上下行）"
+  local m; ask m "请选择" 1
+  if [ "$m" = 2 ]; then
+    info "正在从 $a 进行公网双向测速（约 12 秒）..."
+    local r; r=$(bbr_bench_run_on "$a" public "" "" "" 6 2)
+    local st up dn rtt ret; read -r st up dn rtt ret <<<"$r"
+    if [ "$st" = BENCH_OK ]; then
+      ok "$a 公网测速：↑ ${BLD}${up} Mbps${RST}   ↓ ${BLD}${dn} Mbps${RST}   RTT ${rtt}ms   重传 ${ret}"
+    else err "${r#BENCH_ERR }"; fi
+    return
+  fi
+  node_pick "选择对端测速节点（服务端）" || return
+  local b=$PICKED
+  [ "$a" = "$b" ] && { err "不能选择同一台机器"; return; }
+  if [ "${NV[$b.N_MODE]}" != local ] && [ "${NV[$b.N_MODE]}" != ssh ]; then
+    err "对端 $b 必须为本机或 SSH 管理模式"; return
+  fi
+  bbr_ensure_node_bin "$a" || return
+  bbr_ensure_node_bin "$b" || return
+  local tok rdy srv_pid="" port=$BBR_BENCH_PORT srv_host=""
+  tok=$(gen_key); rdy=$(mktemp)
+  if [ "${NV[$b.N_MODE]}" = local ]; then
+    ( bbr_bench_srv_local "$port" "$tok" 60 > "$rdy" 2>&1 ) & srv_pid=$!
+  else
+    ( rsh "$b" "$BIN _bbr_bench_srv $port $tok 60" </dev/null > "$rdy" 2>&1 ) & srv_pid=$!
+  fi
+  local wi; for wi in 1 2 3 4 5 6 7 8 9 10; do grep -q READY "$rdy" 2>/dev/null && break; sleep 0.3; done
+  rm -f "$rdy"
+  local cip
+  for cip in $(bbr_pick_peer_ips "$a" "$b"); do
+    local r; r=$(bbr_bench_run_on "$a" peer "$cip" "$port" "$tok" 5 4)
+    local st up dn rtt ret; read -r st up dn rtt ret <<<"$r"
+    if [ "$st" = BENCH_OK ]; then
+      srv_host=$cip
+      ok "$a ⇄ $b ($cip)：↑ ${BLD}${up} Mbps${RST}   ↓ ${BLD}${dn} Mbps${RST}   RTT ${rtt}ms   重传 ${ret}"
+      break
+    fi
+  done
+  [ -n "$srv_pid" ] && { kill "$srv_pid" 2>/dev/null || true; wait "$srv_pid" 2>/dev/null || true; }
+  [ "${NV[$b.N_MODE]}" = ssh ] && rsh "$b" "pkill -f ' $tok ' 2>/dev/null || true" </dev/null >/dev/null 2>&1 || true
+  [ -z "$srv_host" ] && err "无法从 $a 连通 $b:$port（请检查安全组或改用公网测速）"
+}
+
+menu_bbr() {
+  while :; do
+    load_all; cls; title "BBR 智能调优（内核检测 · BDP 自计算 · 上下行实测优选）"; echo
+    bbr_status_table; echo
+    echo "  1) ${BLD}全自动智能调试并择优${RST}（多方案双向实测上下行速率，自动应用最优方案 ★ 推荐）"
+    echo "  2) 一键智能自适应调优（按内存/CPU/链路 RTT 与带宽自动计算 BDP，秒级生效）"
+    echo "  3) 手动选择预设方案（均衡 / 高带宽大窗口 / CAKE 抗抖动 / fq_codel / 自定义）"
+    echo "  4) 查看某节点详细内核网络参数与 BBR 诊断报告"
+    echo "  5) 仅执行上下行吞吐实测（节点间双向测速 / 公网测速，不改参数）"
+    echo "  6) 一键恢复原始内核网络参数（回滚单节点 / 全部节点）"
+    echo "  0) 返回"
+    local m; ask m "请选择" 1
+    case $m in
+      1)
+        node_pick "选择要智能调试的节点" || { pause; continue; }
+        local target=$PICKED
+        echo "  选择实测对端方式："
+        echo "   1) 与组网中的另一台节点双向实测（最精准，实测真实中转链路上下行）"
+        echo "   2) 公网双向实测（无需第二台机器，适合单机或测试落地出网速率）"
+        local bm d_bm=1; [ ${#NODES[@]} -lt 2 ] && d_bm=2
+        ask bm "请选择" "$d_bm"
+        local peer="--public"
+        if [ "$bm" = 1 ]; then
+          if node_pick "选择作为测速对端的节点" && [ "$PICKED" != "$target" ]; then
+            peer=$PICKED
+          else
+            err "对端无效"; pause; continue
+          fi
+        fi
+        local bw secs
+        ask bw "预计带宽上限 (Mbps，用于 BDP 计算)" "${NV[$target.N_BBR_BW]:-500}"
+        ask secs "每套方案单向测速时长 (秒，建议 4-6)" "$([ "$peer" = --public ] && echo 6 || echo 4)"
+        [[ $secs =~ ^[0-9]+$ ]] && [ "$secs" -ge 2 ] && [ "$secs" -le 15 ] || secs=4
+        bbr_bench_auto "$target" "$peer" "$secs" 4 "$bw"
+        pause ;;
+      2)
+        [ ${#NODES[@]} -eq 0 ] && { warn "还没有节点"; pause; continue; }
+        echo; print_nodes; echo
+        local a bw rtt n
+        ask a "选择节点（输入 ID/名称，直接回车调优全部节点）" "全部"
+        ask bw "目标链路带宽 (Mbps，用于 BDP 缓冲计算)" 500
+        case $a in
+          ""|全部|all|0)
+            for n in "${NODES[@]}"; do bbr_node_apply "$n" auto "" "$bw" bbr "" --nowait; done ;;
+          *)
+            n=$(node_by_id "$a"); [ -z "$n" ] && node_exists "$a" && n=$a
+            [ -n "$n" ] || { err "无效节点"; pause; continue; }
+            rtt=$(bbr_guess_rtt "$n")
+            ask rtt "目标链路 RTT (ms，已自动估算)" "$rtt"
+            bbr_node_apply "$n" auto "$rtt" "$bw" bbr "" ;;
+        esac
+        pause ;;
+      3)
+        [ ${#NODES[@]} -eq 0 ] && { warn "还没有节点"; pause; continue; }
+        echo; print_nodes; echo
+        local a n prof="" cca="bbr" qd="" rtt="" bw="" pm
+        ask a "选择节点（输入 ID/名称，直接回车应用到全部节点）" "全部"
+        echo "  选择 BBR 调优方案："
+        echo "   1) balanced  — 均衡低延迟（BBR + fq，2xBDP，适合近海/IX 低延迟链路）"
+        echo "   2) highspeed — 高带宽大窗口（BBR + fq，4xBDP + 大发送队列，适合跨境高延迟大带宽）"
+        echo "   3) cake      — CAKE 抗抖动防缓冲膨胀（BBR + cake，适合晚高峰丢包/抖动公网）"
+        echo "   4) fq_codel  — 低队列延迟（BBR + fq_codel，适合游戏/高频小包并发）"
+        echo "   5) custom    — 自定义算法/队列/RTT/带宽"
+        ask pm "请选择方案" 2
+        case $pm in
+          1) prof=balanced; qd=fq ;;
+          2) prof=highspeed; qd=fq ;;
+          3) prof=cake; qd=cake ;;
+          4) prof=fq_codel; qd=fq_codel ;;
+          5) prof=custom
+             ask cca "拥塞控制算法（如 bbr / bbr2 / cubic）" bbr
+             ask qd "队列调度算法（fq / cake / fq_codel）" fq
+             ask rtt "链路 RTT (ms)" 80
+             ask bw "目标带宽 (Mbps)" 500 ;;
+          *) continue ;;
+        esac
+        [ -z "$bw" ] && ask bw "目标带宽 (Mbps)" 500
+        case $a in
+          ""|全部|all|0)
+            for n in "${NODES[@]}"; do bbr_node_apply "$n" "$prof" "$rtt" "$bw" "$cca" "$qd" --nowait; done ;;
+          *)
+            n=$(node_by_id "$a"); [ -z "$n" ] && node_exists "$a" && n=$a
+            [ -n "$n" ] || { err "无效节点"; pause; continue; }
+            bbr_node_apply "$n" "$prof" "$rtt" "$bw" "$cca" "$qd" ;;
+        esac
+        pause ;;
+      4)
+        node_pick "选择要诊断的节点" && {
+          local raw
+          if raw=$(bbr_node_probe "$PICKED"); then
+            bbr_show_diag_pretty "$PICKED" "$raw"
+          else
+            warn "$PICKED 为 $(mode_label "${NV[$PICKED.N_MODE]}") 模式或离线，无法实时采集详情；可在该机执行：wgr bbr status"
+          fi
+        }
+        pause ;;
+      5) bbr_bench_only_ui; pause ;;
+      6)
+        [ ${#NODES[@]} -eq 0 ] && { warn "还没有节点"; pause; continue; }
+        echo; print_nodes; echo
+        local a n
+        ask a "回滚哪个节点？（输入 ID/名称，输入 all 回滚全部）"
+        case $a in
+          all|全部)
+            yesno "确认恢复全部节点的原始内核网络参数？" n && {
+              for n in "${NODES[@]}"; do bbr_node_rollback "$n" --nowait; done
+            } ;;
+          *)
+            n=$(node_by_id "$a"); [ -z "$n" ] && node_exists "$a" && n=$a
+            [ -n "$n" ] && yesno "确认恢复节点 $n 的原始内核网络参数？" y && bbr_node_rollback "$n" ;;
+        esac
+        pause ;;
+      *) return ;;
+    esac
+  done
+}
+
+menu_bbr_local() { # 节点端独立 BBR 调优子菜单
+  while :; do
+    cls
+    local raw; raw=$(bbr_probe_local)
+    bbr_show_diag_pretty "${NODE_NAME:-本机}" "$raw"
+    echo; hr
+    echo "  1) 本机全自动公网实测并应用最优 BBR 方案（推荐）"
+    echo "  2) 本机一键智能自适应调优（按内存/CPU/RTT/带宽计算 BDP）"
+    echo "  3) 手动选择预设方案（balanced / highspeed / cake / fq_codel）"
+    echo "  4) 仅执行本机公网双向测速（不修改参数）"
+    echo "  5) 一键恢复原始内核网络参数（回滚）"
+    echo "  0) 返回"
+    local m; ask m "请选择" 1
+    case $m in
+      1) local bw; ask bw "预计带宽上限 (Mbps)" 500; bbr_autotune_local 6 "$bw"; pause ;;
+      2) local rtt bw; ask rtt "典型链路 RTT (ms)" 60; ask bw "目标带宽 (Mbps)" 500
+         bbr_apply_local auto "$rtt" "$bw" bbr fq; pause ;;
+      3) echo "   1) balanced   2) highspeed   3) cake   4) fq_codel"
+         local pm rtt bw prof=balanced qd=fq
+         ask pm "选择方案" 2
+         case $pm in 1) prof=balanced; qd=fq ;; 2) prof=highspeed; qd=fq ;; 3) prof=cake; qd=cake ;; 4) prof=fq_codel; qd=fq_codel ;; esac
+         ask rtt "典型链路 RTT (ms)" 60; ask bw "目标带宽 (Mbps)" 500
+         bbr_apply_local "$prof" "$rtt" "$bw" bbr "$qd"; pause ;;
+      4) info "正在执行公网双向测速..."
+         local r st up dn rtt ret; r=$(bbr_bench_pub_local 6); read -r st up dn rtt ret <<<"$r"
+         if [ "$st" = BENCH_OK ]; then ok "公网测速：↑ ${BLD}${up} Mbps${RST}   ↓ ${BLD}${dn} Mbps${RST}   RTT ${rtt}ms   重传 ${ret}"
+         else err "${r#BENCH_ERR }"; fi; pause ;;
+      5) yesno "确认恢复原始内核网络参数？" y && bbr_rollback_local; pause ;;
+      *) return ;;
+    esac
+  done
+}
+
+# ============================================================
 #  工具箱
 # ============================================================
 menu_tools() {
   while :; do
     load_all; cls; title "工具箱"
-    echo "  1) 为全部节点开启 BBR 拥塞控制"
+    echo "  1) BBR 智能调优（进入 BBR 调优与实测优选菜单）"
     echo "  2) 查看某节点诊断信息（wg show / iptables / 服务状态）"
     echo "  3) 从某台服务器卸载已部署的组件（保留控制端记录）"
     echo "  4) 备份控制端数据（迁移控制端用）"
@@ -3650,13 +4870,9 @@ menu_tools() {
     echo "  7) 控制端接入服务设置（被控端无需 SSH）"
     echo "  8) 机器无法访问 GitHub 时的部署方法"
     echo "  0) 返回"
-    local m n; ask m "请选择" 0
+    local m; ask m "请选择" 0
     case $m in
-      1) for n in "${NODES[@]}"; do
-           printf '%s ' "${BLD}$n:${RST}"
-           if [ "${NV[$n.N_MODE]}" = local ]; then bash -c "$BBR_CMD"; elif [ "${NV[$n.N_MODE]}" = ssh ]; then rsh "$n" "$BBR_CMD" </dev/null || err "失败"
-           else echo; info "请在该机执行: $BBR_CMD"; fi
-         done; pause ;;
+      1) menu_bbr ;;
       2) node_pick "选择节点" && { case ${NV[$PICKED.N_MODE]} in local) check_local; diag_local ;; ssh) node_exec "$PICKED" "$BIN check; $BIN _diag" </dev/null ;; *) info "请在 $PICKED 上执行: wgr check" ;; esac; }; pause ;;
       3) node_pick "选择节点" && yesno "确认卸载 $PICKED 上的 WireGuard/转发/落地服务？" n && {
            case ${NV[$PICKED.N_MODE]} in
@@ -3789,7 +5005,8 @@ menu_main() {
     echo "  ${BLD}8)${RST} 云防火墙放行清单（每台机器要开哪些端口）"
     echo "  ${BLD}9)${RST} 拓扑总览"
     echo "  ${BLD}10)${RST} 普通端口转发（单机 iptables 转发 / DDNS）"
-    echo "  ${BLD}11)${RST} 工具箱（接入服务 · 无 GitHub 部署 · BBR · 卸载 · 更新）"
+    echo "  ${BLD}11)${RST} BBR 智能调优（内核/BDP 诊断 · 上下行实测优选 · 回滚）"
+    echo "  ${BLD}12)${RST} 工具箱（接入服务 · 无 GitHub 部署 · 卸载 · 更新）"
     echo "  ${BLD}0)${RST} 退出"
     hr
     local m d=1; [ ${#NODES[@]} -gt 0 ] && d=6
@@ -3805,7 +5022,8 @@ menu_main() {
       8) show_fw_checklist; pause ;;
       9) show_topology; pause ;;
       10) menu_forwards ;;
-      11) menu_tools ;;
+      11) menu_bbr ;;
+      12) menu_tools ;;
       0|q) exit 0 ;;
     esac
   done
@@ -3825,8 +5043,9 @@ menu_node_only() {
     echo "  3) 立即从控制端同步（被控端）"
     echo "  4) 重新应用当前配置"
     echo "  5) 诊断信息（wg / iptables / 服务）"
-    echo "  6) 将本机升级为控制端（新建组网）"
-    echo "  7) 卸载本机节点"
+    echo "  6) BBR 智能调优（本机诊断 · 实测优选 · 回滚）"
+    echo "  7) 将本机升级为控制端（新建组网）"
+    echo "  8) 卸载本机节点"
     echo "  0) 退出"
     local m; ask m "请选择" 1
     case $m in
@@ -3835,8 +5054,9 @@ menu_node_only() {
       3) if [ -f "$AGENT_ENV" ]; then rm -f "$BASE/run/agent.applied" "$BASE/run/agent.fail"; AGENT_VERBOSE=1 agent_run; else warn "本机不是被控端模式"; fi; pause ;;
       4) apply_local; pause ;;
       5) diag_local; pause ;;
-      6) ctl_prepare; menu_main ;;
-      7) yesno "确认卸载？" n && { uninstall_local all; exit 0; } ;;
+      6) menu_bbr_local ;;
+      7) ctl_prepare; menu_main ;;
+      8) yesno "确认卸载？" n && { uninstall_local all; exit 0; } ;;
       *) exit 0 ;;
     esac
   done
@@ -3853,6 +5073,7 @@ node_status_pretty() {
       PEER) echo "  $a 对端 ${b:0:10}… 握手 $(fmt_ago "$c" "$now")  ↓ $(human "$e")  ↑ $(human "$f")  $g" ;;
       FWD) echo "转发 $a  ↑ $(human "$b")  ↓ $(human "$c")" ;;
       FWDON) [ "$a" = 1 ] && echo "内核转发: 已开启" || echo "内核转发: ${RED}未开启${RST}" ;;
+      BBR) echo "BBR/网络: CCA=$a  队列=$b  方案=$c  内核=$f" ;;
       PING) echo "下一跳 $a 延迟 $(lat_str "$b")" ;;
     esac
   done
@@ -3892,7 +5113,7 @@ WireGuard-Relay v$VERSION — WireGuard + iptables 多机中转组网
   check             本机自检（任意节点）
   join <地址> <密钥> 被控端接入控制端（无需 SSH）
   sync              被控端立即从控制端同步
-  bbr               为全部节点开启 BBR
+  bbr [命令]        BBR 智能调优：status | auto [节点] | bench [节点A] [节点B|--public] | profile <节点> <方案> | rollback [节点]
   update            更新脚本
   uninstall         卸载本机（含控制端数据）
   version           显示版本
@@ -3914,6 +5135,12 @@ main() {
     _uninstall) uninstall_local ;;
     _agent)     agent_run ;;
     _srvfw)     srv_fw ;;
+    _bbr_info)      bbr_probe_local ;;
+    _bbr_apply)     shift; bbr_apply_local "$@" ;;
+    _bbr_rollback)  bbr_rollback_local ;;
+    _bbr_bench_srv) shift; bbr_bench_srv_local "$@" ;;
+    _bbr_bench_cli) shift; bbr_bench_cli_local "$@" ;;
+    _bbr_bench_pub) shift; bbr_bench_pub_local "$@" ;;
     join)       agent_join "${2:-}" "${3:-}" ;;
     sync)       need_root; [ -f "$AGENT_ENV" ] || die "本机不是被控端模式"; rm -f "$BASE/run/agent.applied" "$BASE/run/agent.fail"; AGENT_VERBOSE=1 agent_run ;;
     check)      need_root; check_local ;;
@@ -3946,8 +5173,70 @@ main() {
     export)  ctl_prepare; load_all; node_exists "${2:-}" || die "用法: wgr export <节点>"
              if [ "${NV[$2.N_MODE]}" = agent ]; then server_ensure >/dev/null && join_command "$2"
              else local tmp; tmp=$(mktemp -d); compile_node "$2" "$tmp/b"; manual_command "$tmp/b"; rm -rf "$tmp"; fi ;;
-    bbr)     ctl_prepare; load_all; local n
-             for n in "${NODES[@]}"; do printf '%s ' "$n:"; node_exec "$n" "$BBR_CMD" </dev/null; done ;;
+    bbr)
+      shift
+      if [ ! -d "$CTL/nodes" ]; then
+        need_root
+        case ${1:-} in
+          "") if [ -t 0 ]; then menu_bbr_local; else bbr_apply_local auto; fi ;;
+          status) bbr_show_diag_pretty "$(hostname)" "$(bbr_probe_local)" ;;
+          auto) bbr_apply_local auto "${2:-60}" "${3:-500}" bbr fq ;;
+          profile) bbr_apply_local "${2:-auto}" "${3:-60}" "${4:-500}" "${5:-bbr}" "${6:-}" ;;
+          bench) bbr_autotune_local "${2:-6}" "${3:-500}" ;;
+          rollback) bbr_rollback_local ;;
+          *) die "用法: wgr bbr [status|auto|profile <方案>|bench|rollback]" ;;
+        esac
+        return
+      fi
+      ctl_prepare; load_all
+      case ${1:-} in
+        "")
+          if [ -t 0 ]; then menu_bbr
+          else local n; for n in "${NODES[@]}"; do bbr_node_apply "$n" auto "" 500 bbr "" --nowait; done; fi ;;
+        status)
+          if [ -n "${2:-}" ]; then
+            node_exists "$2" || die "节点 $2 不存在"
+            local raw; raw=$(bbr_node_probe "$2") || die "无法探测节点 $2"
+            bbr_show_diag_pretty "$2" "$raw"
+          else
+            title "全部节点 BBR 状态"; echo; bbr_status_table
+          fi ;;
+        auto)
+          local tgt=${2:-all} rtt=${3:-} bw=${4:-500} n
+          if [ "$tgt" = all ]; then
+            for n in "${NODES[@]}"; do bbr_node_apply "$n" auto "$rtt" "$bw" bbr "" --nowait; done
+          else
+            node_exists "$tgt" || die "节点 $tgt 不存在"
+            bbr_node_apply "$tgt" auto "$rtt" "$bw" bbr ""
+          fi ;;
+        profile)
+          local tgt=${2:-} prof=${3:-} rtt=${4:-} bw=${5:-500} cca=${6:-bbr} qd=${7:-} n
+          [ -n "$tgt" ] && [ -n "$prof" ] || die "用法: wgr bbr profile <节点|all> <auto|balanced|highspeed|cake|fq_codel> [RTT] [带宽]"
+          if [ "$tgt" = all ]; then
+            for n in "${NODES[@]}"; do bbr_node_apply "$n" "$prof" "$rtt" "$bw" "$cca" "$qd" --nowait; done
+          else
+            node_exists "$tgt" || die "节点 $tgt 不存在"
+            bbr_node_apply "$tgt" "$prof" "$rtt" "$bw" "$cca" "$qd"
+          fi ;;
+        bench)
+          local a=${2:-} b=${3:---public}
+          if [ -z "$a" ] || [ "$a" = --public ]; then
+            local ln; ln=$(local_node) || die "用法: wgr bbr bench <节点A> [节点B|--public]"
+            a=$ln; b=--public
+          fi
+          node_exists "$a" || die "节点 $a 不存在"
+          [ "$b" = --public ] || node_exists "$b" || die "对端节点 $b 不存在"
+          bbr_bench_auto "$a" "$b" ;;
+        rollback)
+          local tgt=${2:-all} n
+          if [ "$tgt" = all ]; then
+            for n in "${NODES[@]}"; do bbr_node_rollback "$n" --nowait; done
+          else
+            node_exists "$tgt" || die "节点 $tgt 不存在"
+            bbr_node_rollback "$tgt"
+          fi ;;
+        *) die "用法: wgr bbr [status [节点]|auto [节点]|profile <节点|all> <方案>|bench <节点A> [节点B|--public]|rollback [节点|all]]" ;;
+      esac ;;
     serve)   ctl_prepare; load_all; server_setup ;;
     update)  need_root; do_update ;;
     uninstall) uninstall_local all ;;
