@@ -3,11 +3,12 @@
 把「国内入口 → IX / CM 中转 → 海外落地」这类多机中转组网，变成**一个菜单、几次回车**的事：
 
 - 🧩 **多台机器一处管理**：在任意一台 VPS（通常是入口机）运行脚本作为「控制端」，其余机器通过 SSH **一键推送部署**；连不上 SSH 的机器也能**导出一行命令手动粘贴**。
-- 🔀 **自由组合连接通路**：按顺序输入节点 ID（如 `1 2 3`）即可生成链路，**每一跳单独选择** WireGuard 隧道或 iptables 直转。
-- 🛡️ **每台机器单独决定是否部署 WireGuard**：不支持 WireGuard 的 OpenVZ/LXC 机器可以只做 iptables 转发；**没有公网入口的 IX/NAT 机器**会自动用 WireGuard 主动连出去，照样能当中转。
-- 📱 **自动生成 Surge 配置与分享链接**：落地机可提供 **WireGuard（Surge 原生）**、**Shadowsocks 2022** 与 **Snell（v4 / v5 / v6，v1.3）**（支持任意组合），脚本直接输出 `wireguard://`、`ss://` 与 Snell 原生导入行（含二维码与 Base64 订阅）、Surge 节点片段、完整 Surge 配置文件以及标准 WireGuard `.conf` 配置。
-- 📊 **可视化状态面板**：实时查看每台机器在线状态、负载、WireGuard 握手、每一跳延迟、每条链路的累计流量和实时速率、每个客户端的连接状态。
-- 🔌 **无需 SSH 也能集中控制（v1.1 / v1.2）**：被控端只需执行**一次**控制端给出的接入命令，之后控制端的所有修改 30 秒内自动同步，状态实时回传；脚本、配置、shadowsocks-rust / snell-server 全部由控制端提供，**被控端完全不需要访问 GitHub**。
+- 🔀 **自由组合连接通路**：按顺序输入节点 ID（如 `1 2 3`）即可生成链路，**每一跳单独选择** WireGuard-TCP 伪装隧道（FakeTCP）、WireGuard UDP 隧道或 iptables 直转。
+- 🎭 **WireGuard-TCP 伪装协议（FakeTCP / Phantun，v1.5）**：把 WireGuard 的 UDP 流量伪装成标准 TCP 流量（完整三次握手、无状态 FakeTCP，**彻底规避 TCP-over-TCP 熔断**），支持作为**机器间组网骨干隧道（`══WG·TCP══►`）**与**落地机接入协议（`WG-TCP`）**，轻松穿透运营商针对 UDP 的封锁与 QoS 限速。
+- 🛡️ **每台机器单独决定是否部署 WireGuard**：不支持 WireGuard 的 OpenVZ/LXC 机器可以只做 iptables 转发；**没有公网入口的 IX/NAT 机器**会自动用 WireGuard / WG-TCP 主动连出去，照样能当中转。
+- 📱 **自动生成 Surge 配置与分享链接**：落地机可提供 **WireGuard（Surge 原生）**、**WireGuard-TCP 伪装落地（FakeTCP，v1.5）**、**Shadowsocks 2022** 与 **Snell（v4 / v5 / v6，v1.3）**（支持任意组合），脚本直接输出 `wireguard://`、`ss://` 与 Snell 原生导入行（含二维码与 Base64 订阅）、Surge 节点片段、完整 Surge 配置文件、标准 WireGuard `.conf` 配置以及 `phantun_client` 客户端接入指南。
+- 📊 **可视化状态面板**：实时查看每台机器在线状态、负载、WireGuard / WG-TCP 握手、每一跳延迟、每条链路的累计流量和实时速率、每个客户端的连接状态。
+- 🔌 **无需 SSH 也能集中控制（v1.1 / v1.2）**：被控端只需执行**一次**控制端给出的接入命令，之后控制端的所有修改 30 秒内自动同步，状态实时回传；脚本、配置、shadowsocks-rust / snell-server / Phantun 全部由控制端提供，**被控端完全不需要访问 GitHub**。
 - 🌉 **专为无公网 IP 的 IX 机器深度优化（v1.2）**：即使 IX 机只能从前置机（如腾讯云 BGP）SSH 登录、且连控制端也无法直连，也支持**经前置机内网中转接入控制端**、**SSH 跳板机（ProxyJump）**、**前置机一键离线 SSH 推送**以及 **IX 内网直转 / 内网 WireGuard**。
 - 🩺 **链路实测 + 故障诊断（v1.1）**：从控制端模拟 Surge 真实走完整条链路，失败时自动定位到「哪台机器、哪个端口、哪个方向」没放行。
 - 🚀 **BBR 智能调优与上下行实测优选（v1.4）**：独立主菜单分支，自动探测内核/BBR 版本（v1/v2/v3）、内存与 CPU，按实测 RTT 与带宽动态计算内存安全 BDP 缓冲区，内置零依赖双向测速对比 `fq` / `fq_codel` / `cake` 与窗口方案并自动应用最优组合，支持实时刷新主网卡队列、被控端同步与一键回滚。
@@ -207,16 +208,40 @@ flowchart LR
 ```
 
 - **客户端协议**由落地机提供：Surge 与落地机之间是端到端的 WireGuard、Shadowsocks 2022 或 Snell（v4/v5/v6）加密，**中间的入口/中转机只做四层转发，看不到明文**。
-- **每一跳**三种方式按需选择：
+- **每一跳**四种方式按需选择：
 
   | 方式 | 适用场景 | 说明 |
   |---|---|---|
-  | `══WG══►` WireGuard 隧道 | 跨境公网段、下一跳没有可达入口、需要加密的段 | 两端都需部署 WireGuard；无公网入口的一端会**主动连出**；若两端通过前置机中转关联，自动优先使用内网/IX IP 握手 |
+  | `══WG·TCP══►` WG-TCP 伪装隧道（FakeTCP） | 跨境公网段、运营商对 UDP 限速/丢包/封锁 | 基于 Phantun 无状态 FakeTCP，将 WireGuard UDP 伪装为真实 TCP 流量（含三次握手），无 TCP-over-TCP 熔断；自动选举服务端/客户端，支持无公网入口节点主动连出 |
+  | `══WG══►` WireGuard 隧道（UDP） | 无 UDP QoS 线路、下一跳没有可达入口、内网加密 | 两端都需部署 WireGuard；无公网入口的一端会**主动连出**；若两端通过前置机中转关联，自动优先使用内网/IX IP 握手 |
   | `──IX直转──►` iptables 内网/IX 直转 | 前置机（如腾讯云 BGP）直连 IX 机内网 IP | 纯内核 DNAT + MASQUERADE 到目标节点的**内网/IX 地址**，零额外开销，无需部署 WireGuard |
   | `──直转──►` iptables 公网直转 | 专线 / 同机房 / 不支持 WireGuard 的 OpenVZ/LXC 机器 | 纯内核 DNAT + MASQUERADE 到目标节点的公网地址，零额外开销 |
 
 - 链路端口：入口与中转机都使用同一个链路端口（默认从 `30001` 递增），最后一跳转发到落地服务端口。
-- 机器之间的 WireGuard 骨干网使用 `10.66.0.<节点ID>`，接口名 `wgr0`；落地机给客户端用的 WireGuard 接口是 `wgc0`，网段 `10.77.<落地ID>.0/24`。
+- 机器之间的 WireGuard 骨干网使用 `10.66.0.<节点ID>`，接口名 `wgr0`；落地机给客户端用的 WireGuard 接口是 `wgc0`，网段 `10.77.<落地ID>.0/24`；WG-TCP (FakeTCP) 服务端与客户端虚拟网卡网段分别为 `10.67.x.x`（`wgp0`/`wgp1`）与 `10.68.<对端ID>.x`（`wgpc<ID>`）。
+
+---
+
+## WireGuard-TCP 伪装协议（FakeTCP / Phantun，v1.5）
+
+国内运营商（尤其是跨网、跨境晚高峰）普遍对长连接 UDP 流量施加严厉的 QoS 限速或直接封锁。如果简单用 WebSocket/SSH 等真实 TCP 隧道封装 WireGuard，又会在丢包时触发 **TCP-over-TCP 熔断（双层拥塞控制与重传雪崩）**。
+
+v1.5 引入基于 **Phantun（Rust 多核异步无状态 FakeTCP）** 的 **WireGuard-TCP 伪装协议**：
+
+- **无 TCP-over-TCP 熔断**：在 TUN 层构造真实 TCP 三次握手（`SYN`/`SYN-ACK`/`ACK`）与递增序列号，让运营商路由器、NAT、防火墙将其识别为普通 TCP 连接；数据面则保持无状态转发，不执行外层重传，完全保留 WireGuard 自身的抗丢包与低延迟特性。
+- **开销极低 + 自动适配内核**：额外封装开销仅约 12 字节（对比 `udp2raw` 的 44+ 字节开销更小、多核吞吐高 ~3 倍），脚本自动将 WG-TCP 骨干 MTU 调整至安全值 `1360`，自动启用 `net.netfilter.nf_conntrack_tcp_be_liberal=1`（防止乱序 FakeTCP 包被内核 conntrack 误丢），并自动配置 `WGR_PRE` DNAT / `WGR_POST` MASQUERADE / `WGR_MSS` 绕行与 `firewalld` 信任区。
+- **两种使用方式，可独立或叠加使用**：
+  1. **机器间骨干组网（`══WG·TCP══►`，Surge / Clash / 小火箭等代理客户端首选）**：
+     - 在节点管理中为两端开启「WireGuard-TCP 伪装」（默认 TCP `51822`，也可设为 `443`），新建链路时选择 `WireGuard-TCP 伪装隧道`。
+     - 脚本自动反对称选举服务端与客户端（无公网入口的 IX/NAT 机自动作为客户端主动拨号，落地机优先作为服务端），支持 DDNS 变更与断线自动重连。
+     - **推荐客户端组合**（入口机仅做内核转发，零代理进程，落地对主动探测静默）：
+       - `Surge / Clash / 小火箭 / Loon / QX ─(SS2022 / Snell)─► 国内入口 ══WG·TCP══► 海外落地`（**全程 100% 纯 TCP**，彻底免疫 UDP QoS，全平台原生支持）
+       - `Surge ─(WireGuard)─► 国内入口 ══WG·TCP══► 海外落地`（国内短距直连 UDP + 跨境 FakeTCP）
+  2. **落地机纯 TCP 接入协议（`WG-TCP` 落地）**：
+     - 在落地机开启「WireGuard-TCP 伪装落地」（默认 TCP `51823`），对外仅暴露 TCP 端口（无需公网开放 UDP）。
+     - 适用于 **Linux / OpenWrt / 旁路由 / 桌面客户端** 端到端使用：菜单 5 自动导出 `Endpoint = 127.0.0.1:51820` 的 `.conf` 与一键 `phantun_client` 接入指南；`wgr test` 会自动拉起临时 `phantun_client` 完成真·端到端 FakeTCP + WireGuard 握手与外网实测。
+     - > [!NOTE]
+       > Surge iOS/macOS 内置 WireGuard 仅支持原生 UDP，无法直接作为 FakeTCP 客户端；Surge / Clash / 小火箭等用户请使用上方的 **方式 1（`══WG·TCP══►` 骨干伪装 + SS2022 / Snell 落地）**。
 
 ### 常见拓扑示例
 
@@ -392,7 +417,7 @@ wgr uninstall       卸载本机（含控制端数据）
 - **云安全组**：部署结束时脚本会按拓扑列出每台机器需要放行的入站端口，菜单 8 / `wgr ports` 可随时查看，请在云厂商控制台逐个核对放行。
 - **系统防火墙**：规则插入在 ufw/iptables 规则之前；检测到 firewalld 时会自动放行所需端口、信任 WireGuard 接口并开启转发。
 - **内核转发**：每次应用规则和每 2 分钟健康检查都会确保 `ip_forward=1`，避免被云镜像自带的 `ip_forward=0` 在重启后覆盖。
-- **跨境公网**：如果某一跳跨境走的是普通公网，裸 UDP 的 WireGuard 可能被 QoS，此时推荐落地使用 **Snell** 或 **Shadowsocks 2022**。
+- **跨境公网**：如果某一跳跨境走的是普通公网、裸 UDP 的 WireGuard 被运营商 QoS 或封锁，可在节点开启 **WG-TCP 伪装（FakeTCP / Phantun）** 使用 `══WG·TCP══►` 跨境伪装组网，并搭配 **Snell** / **Shadowsocks 2022** / **WG-TCP** 落地。
 - **Snell 依赖与版本**：官方 `snell-server` 依赖 `glibc`（Debian/Ubuntu/CentOS/Rocky/Alma/Fedora/Arch 均自带）；v5 会自动在转发与安全组清单中放行 `TCP+UDP`（支持 QUIC Proxy），v4 / v6 仅需放行 `TCP`；v6 官方暂不提供 `armv7l` 构建。
 - **安全**：所有私钥由控制端生成并保存在 `/etc/wgrelay/ctl`（权限 600），请妥善保管；「工具箱 → 备份」可导出用于迁移控制端。
 
@@ -408,6 +433,7 @@ wgr uninstall       卸载本机（含控制端数据）
 | `wgrelay.service` / `wgrelay-check.timer` | iptables 规则开机恢复 / 每 2 分钟健康检查 |
 | `wgr-ss.service` | Shadowsocks 2022 落地（shadowsocks-rust） |
 | `wgr-snell.service` | Snell 落地（`/usr/local/bin/snell-server-v4\|v5\|v6` + `/etc/wgrelay/snell.conf`） |
+| `wgr-pt-*.service` | WireGuard-TCP 伪装服务（Phantun：`/usr/local/bin/phantun_{server,client}`，TUN `wgp0`/`wgp1`/`wgpc*`） |
 | `/etc/sysctl.d/99-zz-wgrelay-bbr.conf` | BBR 智能调优持久化配置（原始备份位于 `/etc/wgrelay/bbr.backup`） |
 | `wgrelay-server.service` | 控制端接入服务（被控端拉取配置、上报状态） |
 | `wgrelay-agent.timer` / `/etc/wgrelay/agent.env` | 被控端：每 30 秒同步一次 / 接入信息 |
@@ -417,6 +443,7 @@ iptables 规则全部位于独立的自定义链 `WGR_PRE / WGR_POST / WGR_FWD /
 ## 致谢
 
 - [WireGuard](https://www.wireguard.com/)
+- [Phantun](https://github.com/dndx/phantun)（无状态 FakeTCP 伪装引擎）
 - [Snell (Surge)](https://kb.nssurge.com/surge-knowledge-base/release-notes/snell)
 - [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust)
 - 思路参考了 [arloor/iptablesUtils](https://github.com/arloor/iptablesUtils) 等经典 iptables 转发脚本

@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.4.0"
+VERSION="1.5.0"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/
@@ -18,6 +18,10 @@ NODE_DIR=$BASE/node                   # 节点端: 已下发的配置包
 BIN=/usr/local/bin/wgr
 BB_NET=10.66.0                        # 机器间 WireGuard 骨干网 10.66.0.0/24
 CL_NET=10.77                          # 客户端网段 10.77.<落地ID>.0/24
+PT_SRV_NET=10.67                      # FakeTCP 服务端 TUN 网段 10.67.{0,1}.{1,2}
+PT_CLI_NET=10.68                      # FakeTCP 客户端 TUN 网段 10.68.<对端ID>.{1,2}
+PT_LOCAL_BASE=52000                   # FakeTCP 客户端本机 UDP 端口基址 (52000 + 对端ID)
+PHANTUN_VER=v0.8.1
 SS_FALLBACK_VER=v1.25.0
 SNELL_V4_VER=v4.1.1
 SNELL_V5_VER=v5.0.1
@@ -262,14 +266,17 @@ ensure_wg() {
 
 sysctl_setup() {
   rm -f /etc/sysctl.d/98-wgrelay.conf
+  modprobe nf_conntrack 2>/dev/null || true
   # 用 zz 前缀保证排在最后加载，避免被云厂商镜像自带的 ip_forward=0 覆盖
+  # nf_conntrack_tcp_be_liberal=1 防止 FakeTCP (WG-TCP) 乱序包被内核 conntrack 丢弃
   cat > /etc/sysctl.d/99-zz-wgrelay.conf <<'EOF'
 # managed-by: wgrelay
 net.ipv4.ip_forward = 1
 net.ipv4.conf.all.rp_filter = 2
 net.ipv4.conf.default.rp_filter = 2
+net.netfilter.nf_conntrack_tcp_be_liberal = 1
 EOF
-  sysctl -q -p /etc/sysctl.d/99-zz-wgrelay.conf >/dev/null 2>&1
+  sysctl -q -e -p /etc/sysctl.d/99-zz-wgrelay.conf >/dev/null 2>&1
   force_forwarding
 }
 force_forwarding() {
@@ -508,6 +515,163 @@ EOF
   return 0
 }
 
+# ---------- WireGuard-TCP 伪装引擎（Phantun 无状态 FakeTCP，防 UDP QoS/封锁） ----------
+phantun_target() { ss_target; }
+phantun_install_bin() {
+  [ -x /usr/local/bin/phantun_server ] && [ -x /usr/local/bin/phantun_client ] && return 0
+  need_cmds curl:curl || return 1
+  local target tmp u got=0
+  target=$(phantun_target) || { err "Phantun 不支持的架构: $(uname -m)"; return 1; }
+  tmp=$(mktemp -d)
+  # 1) 优先从控制端缓存下载（被控端模式，无需访问 GitHub）
+  if [ -f "$AGENT_ENV" ]; then
+    u=$( . "$AGENT_ENV"; echo "${AG_URL:-}" )
+    if [ -n "$u" ] && curl -fsS --connect-timeout 8 --max-time 300 "$u/f/phantun-$target.zip" -o "$tmp/pt.zip" 2>/dev/null \
+       && snell_zip_ok "$tmp/pt.zip"; then
+      got=1; info "已从控制端获取 Phantun $PHANTUN_VER"
+    fi
+  fi
+  # 2) GitHub 及镜像
+  if [ $got = 0 ]; then
+    pkg_pick_proxy
+    info "下载 Phantun $PHANTUN_VER ($target)"
+    for u in $(release_urls "dndx/phantun/releases/download/${PHANTUN_VER}/phantun_${target}.zip"); do
+      if curl -fsSL --connect-timeout 10 --max-time 300 -o "$tmp/pt.zip" "$u" 2>/dev/null && snell_zip_ok "$tmp/pt.zip"; then
+        got=1; break
+      fi
+    done
+  fi
+  if [ $got = 1 ] && snell_unzip "$tmp/pt.zip" "$tmp" && [ -f "$tmp/phantun_server" ] && [ -f "$tmp/phantun_client" ]; then
+    install -m 755 "$tmp/phantun_server" /usr/local/bin/phantun_server
+    install -m 755 "$tmp/phantun_client" /usr/local/bin/phantun_client
+    rm -rf "$tmp"
+    ok "Phantun $PHANTUN_VER（WG-TCP 伪装引擎）安装完成"
+  else
+    rm -rf "$tmp"
+    err "Phantun 下载或解压失败（GitHub 及镜像均不可达）。解决办法任选其一："
+    err "  ① 把该节点改为「被控端接入」模式，由控制端缓存分发；"
+    err "  ② 手动下载 phantun_${target}.zip 解压放到 /usr/local/bin/phantun_{server,client}；"
+    err "  ③ export WGR_GH_PROXY=<可用的 GitHub 加速前缀> 后重试。"
+    return 1
+  fi
+}
+
+phantun_sync() { # 同步本机所有 WireGuard-TCP (FakeTCP) 伪装实例
+  local keep=" " reload=0 rc=0 f bn role tun laddr raddr tloc tpeer unit uname cmd
+  local -a active_units=() changed_units=()
+  if [ -s "$NODE_DIR/phantun.list" ]; then
+    if [ ! -c /dev/net/tun ]; then
+      modprobe tun 2>/dev/null || true
+      [ -c /dev/net/tun ] || { err "系统缺少 /dev/net/tun 设备，无法运行 WG-TCP (FakeTCP) 伪装（常见于受限 OpenVZ/LXC 容器）"; return 1; }
+    fi
+    phantun_install_bin || return 1
+    while read -r role tun laddr raddr tloc tpeer; do
+      [ -z "$role" ] || [ "${role:0:1}" = "#" ] && continue
+      uname="wgr-pt-${tun}"
+      unit="/etc/systemd/system/${uname}.service"
+      keep+="${uname}.service "
+      active_units+=("$uname")
+      case $role in
+        srv|exit)
+          cmd="/usr/local/bin/phantun_server --ipv4-only --local ${laddr} --remote ${raddr} --tun ${tun} --tun-local ${tloc} --tun-peer ${tpeer}" ;;
+        cli)
+          cmd="/usr/local/bin/phantun_client --ipv4-only --local ${laddr} --remote ${raddr} --tun ${tun} --tun-local ${tloc} --tun-peer ${tpeer}" ;;
+        *) continue ;;
+      esac
+      cat > "$unit.new" <<EOF
+$MARK
+[Unit]
+Description=WireGuard-Relay WG-TCP FakeTCP ($role:$tun)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=RUST_LOG=warn
+ExecStart=$cmd
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      if ! cmp -s "$unit.new" "$unit"; then
+        mv -f "$unit.new" "$unit"
+        reload=1
+        changed_units+=("$uname")
+      else
+        rm -f "$unit.new"
+      fi
+    done < "$NODE_DIR/phantun.list"
+  fi
+  for f in /etc/systemd/system/wgr-pt-*.service; do
+    [ -e "$f" ] || continue
+    bn=$(basename "$f")
+    [[ $keep == *" $bn "* ]] && continue
+    systemctl disable --now "$bn" >/dev/null 2>&1
+    rm -f "$f"; reload=1
+    info "已移除不再需要的 WG-TCP 伪装服务 ${bn%.service}"
+  done
+  [ $reload = 1 ] && systemctl daemon-reload
+  local started=0
+  for uname in "${active_units[@]}"; do
+    systemctl enable "$uname" >/dev/null 2>&1
+    if [[ " ${changed_units[*]} " == *" $uname "* ]] || ! systemctl is-active -q "$uname"; then
+      systemctl restart "$uname"; started=1
+    fi
+  done
+  [ $started = 1 ] && sleep 1
+  for uname in "${active_units[@]}"; do
+    if systemctl is-active -q "$uname"; then
+      ok "WG-TCP 伪装服务 $uname 运行中"
+    else
+      err "WG-TCP 伪装服务 $uname 启动失败："
+      journalctl -u "$uname" -n 15 --no-pager 2>/dev/null
+      rc=1
+    fi
+  done
+  return $rc
+}
+
+pt_endpoint_refresh() { # 定期检查 WG-TCP 伪装进程、DDNS 变化与死连接自愈
+  [ -s "$NODE_DIR/phantun.list" ] || return 0
+  mkdir -p "$BASE/run"
+  local now role tun laddr raddr tloc tpeer host cur old lp pub hs uname restart_why
+  now=$(date +%s)
+  while read -r role tun laddr raddr tloc tpeer; do
+    [ -z "$role" ] || [ "${role:0:1}" = "#" ] && continue
+    uname="wgr-pt-${tun}"
+    if ! systemctl is-active -q "$uname" 2>/dev/null; then
+      systemctl restart "$uname" >/dev/null 2>&1 && echo "wgrelay: restarted $uname"
+      continue
+    fi
+    [ "$role" = cli ] || continue
+    restart_why=""
+    host=${raddr%:*}
+    if ! is_ipv4 "$host"; then
+      cur=$(resolve4 "$host")
+      old=$(cat "$BASE/run/pt-${tun}.ip" 2>/dev/null || true)
+      if [ -n "$cur" ] && [ -n "$old" ] && [ "$cur" != "$old" ]; then
+        restart_why="DDNS $host -> $cur"
+      fi
+      [ -n "$cur" ] && echo "$cur" > "$BASE/run/pt-${tun}.ip"
+    fi
+    if [ -z "$restart_why" ] && [ -f /etc/wireguard/wgr0.conf ] && ip link show wgr0 >/dev/null 2>&1; then
+      lp=${laddr##*:}
+      pub=$(awk -v ep="127.0.0.1:$lp" '/^\[Peer\]/{p=""} /^PublicKey/{p=$3} /^Endpoint/{if($3==ep && p!="") print p}' /etc/wireguard/wgr0.conf | head -1)
+      if [ -n "$pub" ]; then
+        hs=$(wg show wgr0 latest-handshakes 2>/dev/null | awk -v k="$pub" '$1==k{print $2}')
+        if [ $(( now - ${hs:-0} )) -gt 180 ]; then
+          restart_why="handshake stale >180s"
+        fi
+      fi
+    fi
+    if [ -n "$restart_why" ]; then
+      systemctl restart "$uname" >/dev/null 2>&1 && echo "wgrelay: restarted $uname ($restart_why)"
+    fi
+  done < "$NODE_DIR/phantun.list"
+}
+
 units_install() {
   local d=/etc/systemd/system changed=0 f
   f=$(mktemp)
@@ -587,7 +751,7 @@ rules_flush() {
 }
 
 load_node_env() {
-  NODE_NAME=; NODE_ID=; BB_IP=; WG_PORT=; EXIT_WG_PORT=; CL_SUBNET=; SS_PORT=; SNELL_PORT=; SNELL_VER=
+  NODE_NAME=; NODE_ID=; BB_IP=; WG_PORT=; WG_TCP_PORT=; EXIT_WG_PORT=; EXIT_WGTCP_PORT=; EXIT_WGTCP_LOCAL_UDP=; PT_CLI_ACTIVE=; CL_SUBNET=; SS_PORT=; SNELL_PORT=; SNELL_VER=
   [ -f "$NODE_DIR/node.env" ] && . "$NODE_DIR/node.env"
 }
 
@@ -626,6 +790,7 @@ rules_apply() {
     for ifc in wgr0 wgc0; do
       [ -f "/etc/wireguard/$ifc.conf" ] && ! ip link show "$ifc" >/dev/null 2>&1 && systemctl restart "wg-quick@$ifc" >/dev/null 2>&1
     done
+    pt_endpoint_refresh
     wg_endpoint_refresh
     force_forwarding
     if cmp -s "$tmp" "$BASE/run/resolved" && hooks_ok; then rm -f "$tmp"; return 0; fi
@@ -633,6 +798,10 @@ rules_apply() {
   fi
   mv -f "$tmp" "$BASE/run/resolved"
   force_forwarding
+  if [ -n "$WG_TCP_PORT" ] || [ -n "$EXIT_WGTCP_PORT" ] || [ "$PT_CLI_ACTIVE" = 1 ]; then
+    modprobe nf_conntrack 2>/dev/null || true
+    sysctl -qw net.netfilter.nf_conntrack_tcp_be_liberal=1 >/dev/null 2>&1 || true
+  fi
   # 重建规则前保存流量计数，保证“累计流量”不因重新部署而清零
   if ipt -n -L WGR_FWD >/dev/null 2>&1; then
     { [ -f "$BASE/run/acc" ] && cat "$BASE/run/acc"; fwd_counters; } | sum_counters > "$BASE/run/acc.tmp" \
@@ -647,9 +816,20 @@ rules_apply() {
     ipt -t "$t" -C "$c" -j "$j" >/dev/null 2>&1 || ipt -t "$t" -I "$c" 1 -j "$j"
   done
 
-  # TCP MSS 钳制，避免隧道内大包黑洞
+  # TCP MSS 钳制，避免隧道内大包黑洞（跳过 Phantun FakeTCP 虚拟网卡，避免篡改伪装 SYN 包）
+  if [ -n "$WG_TCP_PORT" ] || [ -n "$EXIT_WGTCP_PORT" ]; then
+    ipt -t mangle -A WGR_MSS -s "${PT_SRV_NET}.0.0/16" -j RETURN
+    ipt -t mangle -A WGR_MSS -d "${PT_SRV_NET}.0.0/16" -j RETURN
+  fi
+  if [ "$PT_CLI_ACTIVE" = 1 ]; then
+    ipt -t mangle -A WGR_MSS -i wgpc+ -j RETURN
+    ipt -t mangle -A WGR_MSS -o wgpc+ -j RETURN
+  fi
   ipt -t mangle -A WGR_MSS -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
   # 放行本机监听端口（插在防火墙规则之前）
+  if [ -n "$WG_TCP_PORT" ] || [ -n "$EXIT_WGTCP_PORT" ] || [ "$PT_CLI_ACTIVE" = 1 ]; then
+    ipt -A WGR_IN -i lo -m comment --comment "wgr-pt:lo" -j ACCEPT
+  fi
   if [ -n "$WG_PORT" ]; then
     ipt -A WGR_IN -p udp --dport "$WG_PORT" -m comment --comment "wgr-in:backbone" -j ACCEPT
     ipt -A WGR_IN -i wgr0 -j ACCEPT
@@ -662,6 +842,24 @@ rules_apply() {
   if [ -n "$SNELL_PORT" ]; then
     ipt -A WGR_IN -p tcp --dport "$SNELL_PORT" -m comment --comment "wgr-in:exit-snell" -j ACCEPT
     [ "${SNELL_VER:-5}" = 5 ] && ipt -A WGR_IN -p udp --dport "$SNELL_PORT" -m comment --comment "wgr-in:exit-snell" -j ACCEPT
+  fi
+  # WireGuard-TCP 伪装（Phantun FakeTCP：DNAT 到服务端 TUN，客户端 TUN 出站 MASQUERADE）
+  if [ -n "$WG_TCP_PORT" ]; then
+    ipt -t nat -A WGR_PRE -m addrtype --dst-type LOCAL -p tcp --dport "$WG_TCP_PORT" \
+        -m comment --comment "wgr-pt:srv" -j DNAT --to-destination "${PT_SRV_NET}.0.2:$WG_TCP_PORT"
+    ipt -A WGR_FWD -d "${PT_SRV_NET}.0.2" -p tcp --dport "$WG_TCP_PORT" -m comment --comment "wgr-pt:srv-in" -j ACCEPT
+    ipt -A WGR_FWD -s "${PT_SRV_NET}.0.2" -p tcp --sport "$WG_TCP_PORT" -m comment --comment "wgr-pt:srv-out" -j ACCEPT
+  fi
+  if [ -n "$EXIT_WGTCP_PORT" ]; then
+    ipt -t nat -A WGR_PRE -m addrtype --dst-type LOCAL -p tcp --dport "$EXIT_WGTCP_PORT" \
+        -m comment --comment "wgr-pt:exit" -j DNAT --to-destination "${PT_SRV_NET}.1.2:$EXIT_WGTCP_PORT"
+    ipt -A WGR_FWD -d "${PT_SRV_NET}.1.2" -p tcp --dport "$EXIT_WGTCP_PORT" -m comment --comment "wgr-pt:exit-in" -j ACCEPT
+    ipt -A WGR_FWD -s "${PT_SRV_NET}.1.2" -p tcp --sport "$EXIT_WGTCP_PORT" -m comment --comment "wgr-pt:exit-out" -j ACCEPT
+  fi
+  if [ "$PT_CLI_ACTIVE" = 1 ]; then
+    ipt -t nat -A WGR_POST -s "${PT_CLI_NET}.0.0/16" ! -o wgpc+ -m comment --comment "wgr-pt:snat" -j MASQUERADE
+    ipt -A WGR_FWD -i wgpc+ -m comment --comment "wgr-pt:cli-out" -j ACCEPT
+    ipt -A WGR_FWD -o wgpc+ -m comment --comment "wgr-pt:cli-in" -j ACCEPT
   fi
   # 落地: WireGuard 客户端出网 NAT
   if [ -n "$CL_SUBNET" ]; then
@@ -718,6 +916,14 @@ firewall_open() { # 自动放行系统防火墙（firewalld 使用独立的 nfta
       firewall-cmd -q --zone=trusted --add-interface="$i" 2>/dev/null
       firewall-cmd -q --permanent --zone=trusted --add-interface="$i" 2>/dev/null
     done
+    if [ -s "$NODE_DIR/phantun.list" ]; then
+      local _pr _pt _prest
+      while read -r _pr _pt _prest; do
+        [ -n "$_pt" ] || continue
+        firewall-cmd -q --zone=trusted --add-interface="$_pt" 2>/dev/null
+        firewall-cmd -q --permanent --zone=trusted --add-interface="$_pt" 2>/dev/null
+      done < "$NODE_DIR/phantun.list"
+    fi
     firewall-cmd -q --zone="$z" --add-masquerade 2>/dev/null
     firewall-cmd -q --permanent --zone="$z" --add-masquerade 2>/dev/null
     firewall-cmd -q --zone="$z" --add-forward 2>/dev/null
@@ -759,6 +965,7 @@ apply_local() {
   local rc=0
   if [ -f "$NODE_DIR/wgr0.conf" ] || [ -f "$NODE_DIR/wgc0.conf" ]; then ensure_wg || return 1; fi
   sysctl_setup
+  phantun_sync || rc=1
   wg_sync_iface wgr0 || rc=1
   wg_sync_iface wgc0 || rc=1
   ss_sync || rc=1
@@ -784,6 +991,12 @@ uninstall_local() { # uninstall_local [all]
     firewall-cmd -q --permanent --delete-policy=wgr-fwd 2>/dev/null && firewall-cmd -q --reload 2>/dev/null
   fi
   systemctl disable --now wgrelay.service wgrelay-check.timer wgr-ss.service wgr-snell.service wgrelay-agent.timer >/dev/null 2>&1
+  local _ptf
+  for _ptf in /etc/systemd/system/wgr-pt-*.service; do
+    [ -e "$_ptf" ] || continue
+    systemctl disable --now "$(basename "$_ptf")" >/dev/null 2>&1
+    rm -f "$_ptf"
+  done
   local ifc
   for ifc in wgr0 wgc0; do
     if [ -f "/etc/wireguard/$ifc.conf" ] && grep -q "$MARK" "/etc/wireguard/$ifc.conf"; then
@@ -793,15 +1006,16 @@ uninstall_local() { # uninstall_local [all]
   done
   rm -f /etc/systemd/system/wgrelay.service /etc/systemd/system/wgrelay-check.service \
         /etc/systemd/system/wgrelay-check.timer /etc/systemd/system/wgr-ss.service \
-        /etc/systemd/system/wgr-snell.service /etc/sysctl.d/98-wgrelay.conf \
-        /etc/sysctl.d/99-zz-wgrelay.conf /etc/sysctl.d/99-wgrelay-bbr.conf "$BBR_CONF" \
+        /etc/systemd/system/wgr-snell.service \
+        /etc/sysctl.d/98-wgrelay.conf /etc/sysctl.d/99-zz-wgrelay.conf \
+        /etc/sysctl.d/99-wgrelay-bbr.conf "$BBR_CONF" \
         /etc/systemd/system/wgrelay-agent.service /etc/systemd/system/wgrelay-agent.timer
   systemctl daemon-reload 2>/dev/null
   rm -rf "$NODE_DIR" "$BASE/run" "$BASE/ss.json" "$BASE/snell.conf" "$BBR_BAK" "$AGENT_ENV"
   if [ "${1:-}" = all ]; then
     systemctl disable --now wgrelay-server.service >/dev/null 2>&1
     rm -f /etc/systemd/system/wgrelay-server.service; systemctl daemon-reload 2>/dev/null
-    rm -rf "$BASE" /usr/local/bin/ssserver /usr/local/bin/snell-server /usr/local/bin/snell-server-v4 /usr/local/bin/snell-server-v5 /usr/local/bin/snell-server-v6 "$BIN"
+    rm -rf "$BASE" /usr/local/bin/ssserver /usr/local/bin/snell-server /usr/local/bin/snell-server-v4 /usr/local/bin/snell-server-v5 /usr/local/bin/snell-server-v6 /usr/local/bin/phantun_server /usr/local/bin/phantun_client "$BIN"
     ok "已彻底卸载 WireGuard-Relay（含控制端数据与脚本）"
   else
     ok "已卸载本机节点配置（WireGuard/转发规则/落地服务）"
@@ -976,12 +1190,32 @@ check_local() {
       hs=$(wg show wgr0 latest-handshakes 2>/dev/null | awk -v k="$pub" '$1==k{print $2}')
       if [ "${hs:-0}" -gt 0 ] && [ $((now - hs)) -lt 180 ]; then
         ok "与 $name 的 WireGuard 隧道已握手（$(fmt_ago "$hs" "$now")）"
+      elif [[ $ep == 127.0.0.1:* ]]; then
+        local pt_r=""
+        [ -s "$NODE_DIR/phantun.list" ] && pt_r=$(awk -v l="$ep" '$1=="cli" && $3==l {print $4; exit}' "$NODE_DIR/phantun.list")
+        _ck 1 "与 $name 的 WG-TCP 伪装隧道未握手（经 FakeTCP 连接 ${pt_r:-$ep}）" "请确认 $name 云防火墙放行 TCP ${pt_r##*:}，且两端 wgr-pt-* 与 wgr0 均正常运行"
       elif [ "$ep" != "-" ]; then
         _ck 1 "与 $name 的 WireGuard 隧道未握手（本机主动连接 $ep）" "请确认 $name 的云防火墙放行 UDP ${ep##*:}（逐位核对端口号）；且 $name 已部署并启动 wgr0"
       else
-        _ck 1 "与 $name 的 WireGuard 隧道未握手（等待 $name 主动连入本机）" "请确认本机云防火墙放行 UDP $WG_PORT，且 $name 已部署"
+        if [ -n "$WG_TCP_PORT" ]; then
+          _ck 1 "与 $name 的 WireGuard 隧道未握手（等待 $name 主动连入本机）" "请确认本机云防火墙放行 TCP $WG_TCP_PORT（WG-TCP伪装）或 UDP $WG_PORT，且 $name 已部署"
+        else
+          _ck 1 "与 $name 的 WireGuard 隧道未握手（等待 $name 主动连入本机）" "请确认本机云防火墙放行 UDP $WG_PORT，且 $name 已部署"
+        fi
       fi
     done < <(awk 'function out(){ if (p != "") print n, p, e } /^\[Peer\]/{out(); n=""; p=""; e="-"} /^# node:/{n=$3} /^PublicKey/{p=$3} /^Endpoint/{e=$3} END{out()}' "$NODE_DIR/wgr0.conf")
+  fi
+  # WireGuard-TCP 伪装（Phantun）服务检查
+  if [ -s "$NODE_DIR/phantun.list" ]; then
+    local _pr _pt _pl _pre _ptl _ptp
+    while read -r _pr _pt _pl _pre _ptl _ptp; do
+      [ -z "$_pr" ] || [ "${_pr:0:1}" = "#" ] && continue
+      systemctl is-active -q "wgr-pt-$_pt"; _ck $? "WG-TCP 伪装服务 wgr-pt-$_pt ($_pr: $_pl → $_pre) 运行中" "journalctl -u wgr-pt-$_pt -n 20"
+    done < "$NODE_DIR/phantun.list"
+    if [ -f /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal ]; then
+      [ "$(cat /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal 2>/dev/null)" = 1 ]
+      _ck $? "内核 conntrack FakeTCP 乱序宽容模式已开启" "执行: sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=1"
+    fi
   fi
   # 下一跳连通性
   if [ -s "$BASE/run/resolved" ]; then
@@ -1035,7 +1269,7 @@ status_local() {
   b_ver=$(bbr_detect_ver)
   echo "BBR ${b_cca:-?} ${b_nq:-${b_qd:-?}} ${b_prof:-none} ${b_ver:-none} $(uname -r 2>/dev/null || echo -) ${b_mem:-0} ${b_cpu:-1}"
   local ips
-  ips=$(ip -o -4 addr show scope global 2>/dev/null | awk '$2!="wgr0" && $2!="wgc0" && $2!~/^docker|^br-|^veth|^lo/{split($4,a,"/"); print a[1]}' | paste -sd' ' -)
+  ips=$(ip -o -4 addr show scope global 2>/dev/null | awk '$2!="wgr0" && $2!="wgc0" && $2!~/^wgp|^docker|^br-|^veth|^lo/{split($4,a,"/"); print a[1]}' | paste -sd' ' -)
   [ -n "$ips" ] && echo "IPS $ips"
   local ifc
   for ifc in wgr0 wgc0; do
@@ -1046,6 +1280,22 @@ status_local() {
       echo "IF $ifc down"
     fi
   done
+  if [ -s "$NODE_DIR/phantun.list" ]; then
+    local _pt_ok=1 _pt_tot=0 _pr _pt _prest
+    while read -r _pr _pt _prest; do
+      [ -z "$_pr" ] || [ "${_pr:0:1}" = "#" ] && continue
+      _pt_tot=$((_pt_tot + 1))
+      if systemctl is-active -q "wgr-pt-$_pt" 2>/dev/null; then
+        echo "PT $_pt up $_pr"
+      else
+        _pt_ok=0
+        echo "PT $_pt down $_pr"
+      fi
+    done < "$NODE_DIR/phantun.list"
+    if [ $_pt_tot -gt 0 ]; then
+      if [ $_pt_ok = 1 ]; then echo "SVC pt up"; else echo "SVC pt down"; fi
+    fi
+  fi
   if [ -f "$NODE_DIR/ss.json" ]; then
     if systemctl is-active -q wgr-ss 2>/dev/null; then echo "SVC ss up"; else echo "SVC ss down"; fi
   fi
@@ -1080,7 +1330,13 @@ diag_local() {
   for u in wgrelay.service wgrelay-check.timer wg-quick@wgr0 wg-quick@wgc0 wgr-ss wgr-snell; do
     printf '  %-22s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null)"
   done
-  echo; echo "${BLD}# 内核转发${RST} ip_forward=$(sysctl -n net.ipv4.ip_forward 2>/dev/null)  拥塞控制=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)  队列=$(sysctl -n net.core.default_qdisc 2>/dev/null)"
+  local _ptf _ptn
+  for _ptf in /etc/systemd/system/wgr-pt-*.service; do
+    [ -e "$_ptf" ] || continue
+    _ptn=$(basename "$_ptf" .service)
+    printf '  %-22s %s\n' "$_ptn" "$(systemctl is-active "$_ptn" 2>/dev/null)"
+  done
+  echo; echo "${BLD}# 内核转发${RST} ip_forward=$(sysctl -n net.ipv4.ip_forward 2>/dev/null)  tcp_be_liberal=$(sysctl -n net.netfilter.nf_conntrack_tcp_be_liberal 2>/dev/null || echo -)  拥塞控制=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)  队列=$(sysctl -n net.core.default_qdisc 2>/dev/null)"
 }
 
 # ============================================================
@@ -1600,7 +1856,7 @@ self_install() {
 # ============================================================
 #  控制端：拓扑数据模型
 # ============================================================
-NODE_KEYS="N_NAME N_ID N_MODE N_SSH_HOST N_SSH_PORT N_SSH_USER N_PUB N_WG N_WG_PORT N_WG_PRIV N_WG_PUB N_MTU N_EXIT_WG N_EXIT_WG_PORT N_EXIT_WG_PRIV N_EXIT_WG_PUB N_EXIT_SS N_SS_PORT N_SS_METHOD N_SS_KEY N_EXIT_SNELL N_SNELL_PORT N_SNELL_VER N_SNELL_PSK N_SNELL_OBFS N_SNELL_OBFS_HOST N_SNELL_MODE N_BBR_PROFILE N_BBR_RTT N_BBR_BW N_BBR_CCA N_BBR_QDISC N_PROBE_PRIV N_PROBE_PUB N_AGENT_KEY N_LAN N_RELAY_VIA N_RELAY_HOST N_RELAY_PORT N_SSH_JUMP"
+NODE_KEYS="N_NAME N_ID N_MODE N_SSH_HOST N_SSH_PORT N_SSH_USER N_PUB N_WG N_WG_PORT N_WG_TCP N_WG_TCP_PORT N_WG_PRIV N_WG_PUB N_MTU N_EXIT_WG N_EXIT_WG_PORT N_EXIT_WG_PRIV N_EXIT_WG_PUB N_EXIT_WGTCP N_EXIT_WGTCP_PORT N_EXIT_SS N_SS_PORT N_SS_METHOD N_SS_KEY N_EXIT_SNELL N_SNELL_PORT N_SNELL_VER N_SNELL_PSK N_SNELL_OBFS N_SNELL_OBFS_HOST N_SNELL_MODE N_BBR_PROFILE N_BBR_RTT N_BBR_BW N_BBR_CCA N_BBR_QDISC N_PROBE_PRIV N_PROBE_PUB N_AGENT_KEY N_LAN N_RELAY_VIA N_RELAY_HOST N_RELAY_PORT N_SSH_JUMP"
 CHAIN_KEYS="C_NAME C_LABEL C_NODES C_HOPS C_PORT C_SVC C_ENTRY_ADDR C_MTU C_DNS C_SNELL_REUSE C_SNELL_TFO"
 CLIENT_KEYS="K_NAME K_IP K_PRIV K_PUB K_PSK"
 
@@ -1629,7 +1885,7 @@ chain_list() {
 client_list() { # client_list 链路
   local f
   for f in "$CTL/clients/$1"/*.env; do [ -e "$f" ] && basename "$f" .env; done | sort \
-    | awk '$0=="surge"{print; next} {a[++n]=$0} END{for(i=1;i<=n;i++) print a[i]}'
+    | awk '$0=="surge"||$0=="default"{print; next} {a[++n]=$0} END{for(i=1;i<=n;i++) print a[i]}'
 }
 node_load()   { kv_clear $NODE_KEYS;   [ -f "$CTL/nodes/$1.env" ]  && . "$CTL/nodes/$1.env"; }
 chain_load()  { kv_clear $CHAIN_KEYS;  [ -f "$CTL/chains/$1.env" ] && . "$CTL/chains/$1.env"; }
@@ -1656,7 +1912,7 @@ ctl_migrate() { # 为旧版本数据补充新字段
   local n changed=0
   for n in $(node_list); do
     node_load "$n"
-    if [ "$N_EXIT_WG" = 1 ] && [ -z "$N_PROBE_PRIV" ]; then
+    if { [ "$N_EXIT_WG" = 1 ] || [ "$N_EXIT_WGTCP" = 1 ]; } && [ -z "$N_PROBE_PRIV" ]; then
       N_PROBE_PRIV=$(wg genkey); N_PROBE_PUB=$(printf '%s' "$N_PROBE_PRIV" | wg pubkey); node_save; changed=1
     fi
   done
@@ -1693,12 +1949,53 @@ peer_endpoint() { # peer_endpoint 本端 对端 -> 对端供本端拨号的 IP:P
   fi
 }
 
-hop_ok() { # hop_ok A B wg|direct|direct-lan -> 0=可行
+peer_tcp_endpoint() { # peer_tcp_endpoint 本端 对端 -> 对端供本端拨号的 WG-TCP 伪装 IP:Port
+  local x=$1 p=$2 port=${NV[$2.N_WG_TCP_PORT]}
+  [ -n "$port" ] || return 0
+  if [ "${NV[$x.N_RELAY_VIA]}" = "$p" ]; then
+    if [ -n "${NV[$x.N_RELAY_HOST]}" ]; then echo "${NV[$x.N_RELAY_HOST]}:$port"; return; fi
+    if [ -n "${NV[$p.N_LAN]}" ]; then echo "${NV[$p.N_LAN]}:$port"; return; fi
+    if [ -n "${NV[$p.N_PUB]}" ]; then echo "${NV[$p.N_PUB]}:$port"; return; fi
+  elif [ "${NV[$p.N_RELAY_VIA]}" = "$x" ] || [ "${NV[$p.N_SSH_JUMP]}" = "$x" ]; then
+    if [ -n "${NV[$p.N_LAN]}" ]; then echo "${NV[$p.N_LAN]}:$port"; return; fi
+    if [ -n "${NV[$p.N_PUB]}" ]; then echo "${NV[$p.N_PUB]}:$port"; return; fi
+  elif [ "${NV[$p.N_MODE]}" = local ] && [ "${NV[$x.N_MODE]}" = ssh ] && [ -z "${NV[$x.N_SSH_JUMP]}" ] && [ -z "${NV[$x.N_PUB]}" ] && [ -n "${NV[$p.N_LAN]}" ]; then
+    echo "${NV[$p.N_LAN]}:$port"; return
+  elif [ "${NV[$x.N_MODE]}" = local ] && [ "${NV[$p.N_MODE]}" = ssh ] && [ -z "${NV[$x.N_SSH_JUMP]}" ] && [ -z "${NV[$x.N_PUB]}" ] && [ -n "${NV[$p.N_SSH_HOST]}" ]; then
+    echo "${NV[$p.N_SSH_HOST]}:$port"; return
+  elif [ -n "${NV[$p.N_PUB]}" ]; then
+    echo "${NV[$p.N_PUB]}:$port"; return
+  fi
+}
+
+is_exit_node() { # is_exit_node 节点 -> 0=该节点开启了任意落地服务
+  [ "${NV[$1.N_EXIT_WG]}" = 1 ] || [ "${NV[$1.N_EXIT_WGTCP]}" = 1 ] || [ "${NV[$1.N_EXIT_SS]}" = 1 ] || [ "${NV[$1.N_EXIT_SNELL]}" = 1 ]
+}
+
+wgtcp_role() { # wgtcp_role 本端 对端 -> server | client（严格反对称：一方为 server 另一方必为 client）
+  local x=$1 p=$2 ep_xp ep_px
+  ep_xp=$(peer_tcp_endpoint "$x" "$p")
+  ep_px=$(peer_tcp_endpoint "$p" "$x")
+  if [ -n "$ep_xp" ] && [ -z "$ep_px" ]; then echo client; return; fi
+  if [ -z "$ep_xp" ] && [ -n "$ep_px" ]; then echo server; return; fi
+  local ex=0 ep=0
+  is_exit_node "$x" && ex=1
+  is_exit_node "$p" && ep=1
+  if [ "$ex" != "$ep" ]; then
+    [ "$ex" = 1 ] && echo server || echo client
+    return
+  fi
+  if [ "${NV[$x.N_ID]:-0}" -gt "${NV[$p.N_ID]:-0}" ]; then echo server; else echo client; fi
+}
+
+hop_ok() { # hop_ok A B wg|wg-tcp|direct|direct-lan -> 0=可行
   local a=$1 b=$2 t=$3
   case $t in
     direct)     [ -n "${NV[$b.N_PUB]}" ] ;;
     direct-lan) [ -n "${NV[$b.N_LAN]}" ] ;;
     wg)         [ "${NV[$a.N_WG]}" = 1 ] && [ "${NV[$b.N_WG]}" = 1 ] && [ -n "$(peer_endpoint "$a" "$b")$(peer_endpoint "$b" "$a")" ] ;;
+    wg-tcp)     [ "${NV[$a.N_WG]}" = 1 ] && [ "${NV[$b.N_WG]}" = 1 ] && [ "${NV[$a.N_WG_TCP]}" = 1 ] && [ "${NV[$b.N_WG_TCP]}" = 1 ] \
+                && [ -n "$(peer_tcp_endpoint "$a" "$b")$(peer_tcp_endpoint "$b" "$a")" ] ;;
     *) return 1 ;;
   esac
 }
@@ -1712,6 +2009,7 @@ chain_check() { # 输出错误信息；为空表示有效
   [ -n "${CV[$c.C_ENTRY_ADDR]}${NV[${ns[0]}.N_PUB]}" ] || { echo "入口 ${ns[0]} 没有公网入口地址"; return; }
   case ${CV[$c.C_SVC]} in
     wg)    [ "${NV[${ns[k]}.N_EXIT_WG]}" = 1 ]    || { echo "落地 ${ns[k]} 未开启 WireGuard 落地服务"; return; } ;;
+    wgtcp) [ "${NV[${ns[k]}.N_EXIT_WGTCP]}" = 1 ] || { echo "落地 ${ns[k]} 未开启 WireGuard-TCP 伪装落地服务"; return; } ;;
     ss)    [ "${NV[${ns[k]}.N_EXIT_SS]}" = 1 ]    || { echo "落地 ${ns[k]} 未开启 SS2022 落地服务"; return; } ;;
     snell) [ "${NV[${ns[k]}.N_EXIT_SNELL]}" = 1 ] || { echo "落地 ${ns[k]} 未开启 Snell 落地服务"; return; } ;;
     *)     echo "未知的落地服务类型：${CV[$c.C_SVC]}"; return ;;
@@ -1721,11 +2019,19 @@ chain_check() { # 输出错误信息；为空表示有效
   done
 }
 
-hop_label() { case $1 in wg) echo "WireGuard 隧道" ;; direct-lan) echo "iptables 内网/IX 直转" ;; *) echo "iptables 直转" ;; esac; }
-svc_label() { # svc_label wg|ss|snell [落地节点]
+hop_label() {
   case $1 in
-    wg) echo "WireGuard" ;;
-    ss) echo "SS2022" ;;
+    wg)         echo "WireGuard 隧道" ;;
+    wg-tcp)     echo "WireGuard-TCP 伪装隧道 (FakeTCP)" ;;
+    direct-lan) echo "iptables 内网/IX 直转" ;;
+    *)          echo "iptables 直转" ;;
+  esac
+}
+svc_label() { # svc_label wg|wgtcp|ss|snell [落地节点]
+  case $1 in
+    wg)    echo "WireGuard" ;;
+    wgtcp) echo "WG-TCP" ;;
+    ss)    echo "SS2022" ;;
     snell)
       if [ -n "${2:-}" ] && [ -n "${NV[$2.N_SNELL_VER]}" ]; then
         echo "Snell v${NV[$2.N_SNELL_VER]}"
@@ -1735,9 +2041,10 @@ svc_label() { # svc_label wg|ss|snell [落地节点]
     *) echo "$1" ;;
   esac
 }
-svc_port() { # svc_port 节点 wg|ss|snell
+svc_port() { # svc_port 节点 wg|wgtcp|ss|snell
   case $2 in
     wg)    echo "${NV[$1.N_EXIT_WG_PORT]}" ;;
+    wgtcp) echo "${NV[$1.N_EXIT_WGTCP_PORT]}" ;;
     ss)    echo "${NV[$1.N_SS_PORT]}" ;;
     snell) echo "${NV[$1.N_SNELL_PORT]}" ;;
   esac
@@ -1745,8 +2052,9 @@ svc_port() { # svc_port 节点 wg|ss|snell
 chain_proto() { # chain_proto 链路 -> udp | tcp | both（iptables 转发协议）
   local c=$1 exit
   case ${CV[$c.C_SVC]} in
-    wg) echo udp ;;
-    ss) echo both ;;
+    wg)    echo udp ;;
+    wgtcp) echo tcp ;;
+    ss)    echo both ;;
     snell)
       exit=$(last_of "${CV[$c.C_NODES]}")
       # Snell v5 支持 QUIC Proxy（需同端口 UDP），v4/v6 为 UDP-over-TCP（仅需 TCP）
@@ -1782,7 +2090,9 @@ used_ports() { # 所有已占用端口（全局）
   for n in "${NODES[@]}"; do
     echo "${NV[$n.N_SSH_PORT]:-22}"
     [ "${NV[$n.N_WG]}" = 1 ] && echo "${NV[$n.N_WG_PORT]}"
-    [ "${NV[$n.N_EXIT_WG]}" = 1 ] && echo "${NV[$n.N_EXIT_WG_PORT]}"
+    [ "${NV[$n.N_WG]}" = 1 ] && [ "${NV[$n.N_WG_TCP]}" = 1 ] && echo "${NV[$n.N_WG_TCP_PORT]}"
+    { [ "${NV[$n.N_EXIT_WG]}" = 1 ] || [ "${NV[$n.N_EXIT_WGTCP]}" = 1 ]; } && [ -n "${NV[$n.N_EXIT_WG_PORT]}" ] && echo "${NV[$n.N_EXIT_WG_PORT]}"
+    [ "${NV[$n.N_EXIT_WGTCP]}" = 1 ] && echo "${NV[$n.N_EXIT_WGTCP_PORT]}"
     [ "${NV[$n.N_EXIT_SS]}" = 1 ] && echo "${NV[$n.N_SS_PORT]}"
     [ "${NV[$n.N_EXIT_SNELL]}" = 1 ] && echo "${NV[$n.N_SNELL_PORT]}"
     [ -n "${NV[$n.N_RELAY_PORT]}" ] && echo "${NV[$n.N_RELAY_PORT]}"
@@ -1821,21 +2131,55 @@ compile_node() { # compile_node 节点 输出目录
   local X=$1 out=$2 id=${NV[$1.N_ID]}
   rm -rf "$out"; mkdir -p "$out"; chmod 700 "$out"
   local c j k ns hs a b p
-  declare -A peers=()
+  declare -A peers=() pt_peers=()
   for c in "${CHAINS[@]}"; do
     [ -n "${CHAIN_ERR[$c]}" ] && continue
     read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
     for ((j = 0; j < ${#hs[@]}; j++)); do
-      [ "${hs[j]}" = wg ] || continue
+      [ "${hs[j]}" = wg ] || [ "${hs[j]}" = wg-tcp ] || continue
       a=${ns[j]}; b=${ns[j+1]}
-      [ "$a" = "$X" ] && peers[$b]=1
-      [ "$b" = "$X" ] && peers[$a]=1
+      if [ "$a" = "$X" ]; then
+        peers[$b]=1; [ "${hs[j]}" = wg-tcp ] && pt_peers[$b]=1
+      elif [ "$b" = "$X" ]; then
+        peers[$a]=1; [ "${hs[j]}" = wg-tcp ] && pt_peers[$a]=1
+      fi
     done
   done
+  local pt_srv_need=0 pt_cli_need=0 pt_exit_need=0 role pid pep
+  local -a pt_lines=()
+  for p in $(printf '%s\n' "${!pt_peers[@]}" | sort); do
+    role=$(wgtcp_role "$X" "$p")
+    if [ "$role" = server ]; then
+      pt_srv_need=1
+    else
+      pt_cli_need=1
+      pid=${NV[$p.N_ID]}
+      pep=$(peer_tcp_endpoint "$X" "$p")
+      pt_lines+=("cli wgpc${pid} 127.0.0.1:$((PT_LOCAL_BASE + pid)) ${pep} ${PT_CLI_NET}.${pid}.1 ${PT_CLI_NET}.${pid}.2")
+    fi
+  done
+  [ "${NV[$X.N_EXIT_WGTCP]}" = 1 ] && pt_exit_need=1
+  if [ "$pt_srv_need" = 1 ] || [ "$pt_exit_need" = 1 ] || [ "$pt_cli_need" = 1 ]; then
+    {
+      echo "$MARK  node=$X phantun"
+      [ "$pt_srv_need" = 1 ] && echo "srv wgp0 ${NV[$X.N_WG_TCP_PORT]} 127.0.0.1:${NV[$X.N_WG_PORT]} ${PT_SRV_NET}.0.1 ${PT_SRV_NET}.0.2"
+      [ "$pt_exit_need" = 1 ] && echo "exit wgp1 ${NV[$X.N_EXIT_WGTCP_PORT]} 127.0.0.1:${NV[$X.N_EXIT_WG_PORT]} ${PT_SRV_NET}.1.1 ${PT_SRV_NET}.1.2"
+      local _pl; for _pl in "${pt_lines[@]}"; do echo "$_pl"; done
+    } > "$out/phantun.list"
+  fi
   {
     echo "NODE_NAME='$X'"; echo "NODE_ID='$id'"; echo "BB_IP='$BB_NET.$id'"
     [ ${#peers[@]} -gt 0 ] && echo "WG_PORT='${NV[$X.N_WG_PORT]}'"
-    [ "${NV[$X.N_EXIT_WG]}" = 1 ] && { echo "EXIT_WG_PORT='${NV[$X.N_EXIT_WG_PORT]}'"; echo "CL_SUBNET='$CL_NET.$id.0/24'"; }
+    [ "$pt_srv_need" = 1 ] && echo "WG_TCP_PORT='${NV[$X.N_WG_TCP_PORT]}'"
+    [ "$pt_cli_need" = 1 ] && echo "PT_CLI_ACTIVE='1'"
+    [ "${NV[$X.N_EXIT_WG]}" = 1 ] && echo "EXIT_WG_PORT='${NV[$X.N_EXIT_WG_PORT]}'"
+    if [ "${NV[$X.N_EXIT_WGTCP]}" = 1 ]; then
+      echo "EXIT_WGTCP_PORT='${NV[$X.N_EXIT_WGTCP_PORT]}'"
+      echo "EXIT_WGTCP_LOCAL_UDP='${NV[$X.N_EXIT_WG_PORT]}'"
+    fi
+    if [ "${NV[$X.N_EXIT_WG]}" = 1 ] || [ "${NV[$X.N_EXIT_WGTCP]}" = 1 ]; then
+      echo "CL_SUBNET='$CL_NET.$id.0/24'"
+    fi
     [ "${NV[$X.N_EXIT_SS]}" = 1 ] && echo "SS_PORT='${NV[$X.N_SS_PORT]}'"
     if [ "${NV[$X.N_EXIT_SNELL]}" = 1 ]; then
       echo "SNELL_PORT='${NV[$X.N_SNELL_PORT]}'"
@@ -1845,24 +2189,38 @@ compile_node() { # compile_node 节点 输出目录
 
   # 骨干 WireGuard（wgr0）
   if [ ${#peers[@]} -gt 0 ]; then
+    local wg_mtu=${NV[$X.N_MTU]:-1380}
+    [ ${#pt_peers[@]} -gt 0 ] && [ "$wg_mtu" -gt 1360 ] && wg_mtu=1360
     {
       echo "[Interface]"
       echo "$MARK  node=$X"
       echo "Address = $BB_NET.$id/24"
       echo "ListenPort = ${NV[$X.N_WG_PORT]}"
       echo "PrivateKey = ${NV[$X.N_WG_PRIV]}"
-      echo "MTU = ${NV[$X.N_MTU]:-1380}"
+      echo "MTU = $wg_mtu"
       for p in $(printf '%s\n' "${!peers[@]}" | sort); do
         echo
         echo "[Peer]"
         echo "# node: $p"
-        echo "PublicKey = ${NV[$p.N_WG_PUB]}"
-        echo "PresharedKey = $(link_psk "$X" "$p")"
-        echo "AllowedIPs = $BB_NET.${NV[$p.N_ID]}/32"
-        local ep; ep=$(peer_endpoint "$X" "$p")
-        if [ -n "$ep" ]; then
-          echo "Endpoint = $ep"
-          echo "PersistentKeepalive = 25"
+        if [ -n "${pt_peers[$p]:-}" ]; then
+          role=$(wgtcp_role "$X" "$p")
+          echo "# transport: wg-tcp ($role)"
+          echo "PublicKey = ${NV[$p.N_WG_PUB]}"
+          echo "PresharedKey = $(link_psk "$X" "$p")"
+          echo "AllowedIPs = $BB_NET.${NV[$p.N_ID]}/32"
+          if [ "$role" = client ]; then
+            echo "Endpoint = 127.0.0.1:$((PT_LOCAL_BASE + ${NV[$p.N_ID]}))"
+            echo "PersistentKeepalive = 25"
+          fi
+        else
+          echo "PublicKey = ${NV[$p.N_WG_PUB]}"
+          echo "PresharedKey = $(link_psk "$X" "$p")"
+          echo "AllowedIPs = $BB_NET.${NV[$p.N_ID]}/32"
+          local ep; ep=$(peer_endpoint "$X" "$p")
+          if [ -n "$ep" ]; then
+            echo "Endpoint = $ep"
+            echo "PersistentKeepalive = 25"
+          fi
         fi
       done
     } > "$out/wgr0.conf"
@@ -1879,7 +2237,7 @@ compile_node() { # compile_node 节点 输出目录
       [ "${ns[j]}" = "$X" ] || continue
       b=${ns[j+1]}
       case ${hs[j]} in
-        wg)         th=$(bb_ip "$b") ;;
+        wg|wg-tcp)  th=$(bb_ip "$b") ;;
         direct-lan) th=${NV[$b.N_LAN]} ;;
         *)          th=${NV[$b.N_PUB]} ;;
       esac
@@ -1903,8 +2261,8 @@ compile_node() { # compile_node 节点 输出目录
     done
   fi
 
-  # 落地：WireGuard 客户端接入（wgc0）
-  if [ "${NV[$X.N_EXIT_WG]}" = 1 ]; then
+  # 落地：WireGuard / WireGuard-TCP 客户端接入（wgc0）
+  if [ "${NV[$X.N_EXIT_WG]}" = 1 ] || [ "${NV[$X.N_EXIT_WGTCP]}" = 1 ]; then
     {
       echo "[Interface]"
       echo "$MARK  node=$X exit"
@@ -1914,7 +2272,7 @@ compile_node() { # compile_node 节点 输出目录
       echo "MTU = 1280"
       for c in "${CHAINS[@]}"; do
         [ -n "${CHAIN_ERR[$c]}" ] && continue
-        [ "${CV[$c.C_SVC]}" = wg ] || continue
+        [ "${CV[$c.C_SVC]}" = wg ] || [ "${CV[$c.C_SVC]}" = wgtcp ] || continue
         read -ra ns <<<"${CV[$c.C_NODES]}"
         [ "${ns[${#ns[@]}-1]}" = "$X" ] || continue
         for k in $(client_list "$c"); do
@@ -2377,6 +2735,20 @@ snell_prefetch() { # snell_prefetch 4|5|6 —— 为被控端缓存 snell-server
   done
 }
 
+phantun_prefetch() { # 为被控端缓存 Phantun（WG-TCP 伪装引擎，被控端无需访问 GitHub）
+  local t f u
+  for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+    f="$CTL/serve/f/phantun-$t.zip"; [ -s "$f" ] && continue
+    info "控制端缓存 Phantun $PHANTUN_VER ($t) 供被控端下载..."
+    for u in $(release_urls "dndx/phantun/releases/download/${PHANTUN_VER}/phantun_${t}.zip"); do
+      if curl -fsSL --connect-timeout 10 --max-time 300 "$u" -o "$f.tmp" 2>/dev/null && snell_zip_ok "$f.tmp"; then
+        mv -f "$f.tmp" "$f"; break
+      fi
+    done
+    rm -f "$f.tmp"
+  done
+}
+
 agent_revoke() { # 删除某节点在控制端接入服务中残留的加密配置包与状态
   local key=${NV[$1.N_AGENT_KEY]:-} id
   [ -n "$key" ] || return 0
@@ -2406,6 +2778,7 @@ agent_publish() { # agent_publish 节点 [uninstall] —— 加密发布配置�
   id=$(agent_id "$key"); mkdir -p "$CTL/serve/b" "$CTL/serve/s" "$CTL/serve/f"
   serve_sync_script
   tmp=$(mktemp -d); compile_node "$n" "$tmp/b"; h=$(bundle_hash "$tmp/b")
+  local need_pt=0; [ -s "$tmp/b/phantun.list" ] && need_pt=1
   {
     echo "HASH='$h'"
     echo "SCRIPT_SHA='$(sha256sum "$CTL/serve/wgr.sh" | cut -c1-64)'"
@@ -2417,6 +2790,7 @@ agent_publish() { # agent_publish 节点 [uninstall] —— 加密发布配置�
   if [ "${2:-}" = uninstall ]; then mkdir -p "$CTL/serve/u"; touch "$CTL/serve/u/$id"; return 0; fi
   [ "${NV[$n.N_EXIT_SS]}" = 1 ] && ss_prefetch
   [ "${NV[$n.N_EXIT_SNELL]}" = 1 ] && snell_prefetch "${NV[$n.N_SNELL_VER]:-5}"
+  [ "$need_pt" = 1 ] && phantun_prefetch
   PUB_HASH=$h; mkdir -p "$CTL/state"; echo "$h" > "$CTL/state/$n.hash"
 }
 
@@ -2503,7 +2877,7 @@ show_join() {
 node_ips_hint() { # 读取某节点已知的内网/本机 IP 列表
   local n=$1 ips=""
   if [ "${NV[$n.N_MODE]}" = local ]; then
-    ips=$(ip -o -4 addr show scope global 2>/dev/null | awk '$2!="wgr0" && $2!="wgc0" && $2!~/^docker|^br-|^veth|^lo/{split($4,a,"/"); print a[1]}' | paste -sd' ' -)
+    ips=$(ip -o -4 addr show scope global 2>/dev/null | awk '$2!="wgr0" && $2!="wgc0" && $2!~/^wgp|^docker|^br-|^veth|^lo/{split($4,a,"/"); print a[1]}' | paste -sd' ' -)
   elif [ -f "$CTL/state/$n.ips" ]; then
     ips=$(cat "$CTL/state/$n.ips")
   elif [ "${NV[$n.N_MODE]}" = agent ]; then
@@ -2580,20 +2954,41 @@ sync_relay_if_needed() { # sync_relay_if_needed 节点 —— 若该节点经非
 #  控制端：云防火墙放行清单（精确到每台机器、每个端口）
 # ============================================================
 fw_ports() { # fw_ports 节点 -> 每行: 协议 端口 说明
-  local X=$1 c ns hs k j o lbl proto dialers=() seen=" "
+  local X=$1 c ns hs k j o lbl proto dialers=() tcp_dialers=() seen=" " tseen=" "
+  declare -A _fw_pt=()
   if [ "${NV[$X.N_WG]}" = 1 ]; then
     for c in "${CHAINS[@]}"; do
       [ -n "${CHAIN_ERR[$c]}" ] && continue
       read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
       for ((j = 0; j < ${#hs[@]}; j++)); do
-        [ "${hs[j]}" = wg ] || continue
+        [ "${hs[j]}" = wg-tcp ] || continue
         o=""; [ "${ns[j]}" = "$X" ] && o=${ns[j+1]}; [ "${ns[j+1]}" = "$X" ] && o=${ns[j]}
-        [ -n "$o" ] && [ -n "$(peer_endpoint "$o" "$X")" ] && [[ $seen != *" $o "* ]] && { seen+="$o "; dialers+=("$o"); }
+        [ -n "$o" ] && _fw_pt[$o]=1
+      done
+    done
+    for c in "${CHAINS[@]}"; do
+      [ -n "${CHAIN_ERR[$c]}" ] && continue
+      read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
+      for ((j = 0; j < ${#hs[@]}; j++)); do
+        [ "${hs[j]}" = wg ] || [ "${hs[j]}" = wg-tcp ] || continue
+        o=""; [ "${ns[j]}" = "$X" ] && o=${ns[j+1]}; [ "${ns[j+1]}" = "$X" ] && o=${ns[j]}
+        [ -n "$o" ] || continue
+        if [ -n "${_fw_pt[$o]:-}" ]; then
+          if [ "$(wgtcp_role "$X" "$o")" = server ] && [[ $tseen != *" $o "* ]]; then
+            tseen+="$o "; tcp_dialers+=("$o")
+          fi
+        else
+          [ -n "$(peer_endpoint "$o" "$X")" ] && [[ $seen != *" $o "* ]] && { seen+="$o "; dialers+=("$o"); }
+        fi
       done
     done
     if [ ${#dialers[@]} -gt 0 ]; then
       if [ -n "${NV[$X.N_PUB]}" ]; then echo "UDP ${NV[$X.N_WG_PORT]} WireGuard骨干（供 ${dialers[*]} 连入）"
       else echo "UDP ${NV[$X.N_WG_PORT]} WireGuard骨干（仅内网/IX：供 ${dialers[*]} 连入）"; fi
+    fi
+    if [ ${#tcp_dialers[@]} -gt 0 ]; then
+      if [ -n "${NV[$X.N_PUB]}" ]; then echo "TCP ${NV[$X.N_WG_TCP_PORT]} WireGuard-TCP伪装骨干（FakeTCP，供 ${tcp_dialers[*]} 连入）"
+      else echo "TCP ${NV[$X.N_WG_TCP_PORT]} WireGuard-TCP伪装骨干（仅内网/IX：供 ${tcp_dialers[*]} 连入）"; fi
     fi
   fi
   for c in "${CHAINS[@]}"; do
@@ -2601,12 +2996,14 @@ fw_ports() { # fw_ports 节点 -> 每行: 协议 端口 说明
     read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
     k=$(( ${#ns[@]} - 1 )); lbl=$(proxy_name "$c")
     proto=$(chain_fw_proto "$c")
+    local cli_hint="Surge 连入" direct_hint="Surge 直连"
+    if [ "${CV[$c.C_SVC]}" = wgtcp ]; then cli_hint="WG-TCP客户端连入"; direct_hint="WG-TCP客户端直连"; fi
     for ((j = 0; j <= k; j++)); do
       [ "${ns[j]}" = "$X" ] || continue
-      if [ $j -eq 0 ] && [ $k -gt 0 ]; then echo "$proto ${CV[$c.C_PORT]} 链路「$lbl」入口（Surge 连入）"
+      if [ $j -eq 0 ] && [ $k -gt 0 ]; then echo "$proto ${CV[$c.C_PORT]} 链路「$lbl」入口（$cli_hint）"
       elif [ $j -gt 0 ] && [ $j -lt $k ] && [ "${hs[j-1]}" = direct ]; then echo "$proto ${CV[$c.C_PORT]} 链路「$lbl」中转（${ns[j-1]} 直转连入）"
       elif [ $j -gt 0 ] && [ $j -lt $k ] && [ "${hs[j-1]}" = direct-lan ]; then echo "$proto ${CV[$c.C_PORT]} 链路「$lbl」中转（仅内网/IX：${ns[j-1]} 直转连入）"
-      elif [ $j -eq $k ] && [ $k -eq 0 ]; then echo "$proto $(svc_port "$X" "${CV[$c.C_SVC]}") 链路「$lbl」落地（Surge 直连）"
+      elif [ $j -eq $k ] && [ $k -eq 0 ]; then echo "$proto $(svc_port "$X" "${CV[$c.C_SVC]}") 链路「$lbl」落地（$direct_hint）"
       elif [ $j -eq $k ] && [ "${hs[j-1]}" = direct ]; then echo "$proto $(svc_port "$X" "${CV[$c.C_SVC]}") 链路「$lbl」落地（${ns[j-1]} 直转连入）"
       elif [ $j -eq $k ] && [ "${hs[j-1]}" = direct-lan ]; then echo "$proto $(svc_port "$X" "${CV[$c.C_SVC]}") 链路「$lbl」落地（仅内网/IX：${ns[j-1]} 直转连入）"
       fi
@@ -2668,6 +3065,38 @@ probe_wg() { # probe_wg 目标IP 端口 落地公钥 探测私钥 探测地址 �
   echo "$r"
 }
 
+probe_wgtcp() { # probe_wgtcp 目标IP TCP端口 落地公钥 探测私钥 探测地址 落地网关 -> "ok 延迟 外网" | "hs - 外网" | "notun" | "fail 原因"
+  local ip=$1 p=$2 pub=$3 priv=$4 addr=$5 gw=$6 lp=52999 tun=wgpprb pid="" r
+  if [ ! -c /dev/net/tun ]; then
+    modprobe tun 2>/dev/null || true
+    [ -c /dev/net/tun ] || { echo "notun"; return; }
+  fi
+  if [ ! -x /usr/local/bin/phantun_client ]; then
+    phantun_install_bin >/dev/null 2>&1 || { echo "notun"; return; }
+  fi
+  modprobe nf_conntrack 2>/dev/null || true
+  sysctl -qw net.netfilter.nf_conntrack_tcp_be_liberal=1 >/dev/null 2>&1 || true
+  ip link del "$tun" 2>/dev/null
+  ipt -t nat -I POSTROUTING 1 -s "${PT_CLI_NET}.254.2/32" ! -o "$tun" -m comment --comment "wgr-probe" -j MASQUERADE 2>/dev/null
+  ipt -I FORWARD 1 -i "$tun" -m comment --comment "wgr-probe" -j ACCEPT 2>/dev/null
+  ipt -I FORWARD 1 -o "$tun" -m comment --comment "wgr-probe" -j ACCEPT 2>/dev/null
+  RUST_LOG=error /usr/local/bin/phantun_client --ipv4-only --local "127.0.0.1:$lp" --remote "$ip:$p" \
+    --tun "$tun" --tun-local "${PT_CLI_NET}.254.1" --tun-peer "${PT_CLI_NET}.254.2" >/dev/null 2>&1 &
+  pid=$!
+  local i; for i in 1 2 3 4 5 6 7 8; do ip link show "$tun" >/dev/null 2>&1 && break; sleep 0.2; done
+  if kill -0 "$pid" 2>/dev/null; then
+    r=$(probe_wg 127.0.0.1 "$lp" "$pub" "$priv" "$addr" "$gw")
+  else
+    r="fail 临时 phantun_client 启动失败"
+  fi
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  ipt -t nat -D POSTROUTING -s "${PT_CLI_NET}.254.2/32" ! -o "$tun" -m comment --comment "wgr-probe" -j MASQUERADE 2>/dev/null
+  ipt -D FORWARD -i "$tun" -m comment --comment "wgr-probe" -j ACCEPT 2>/dev/null
+  ipt -D FORWARD -o "$tun" -m comment --comment "wgr-probe" -j ACCEPT 2>/dev/null
+  ip link del "$tun" 2>/dev/null
+  echo "$r"
+}
+
 node_fwd_up() { # 读取节点上某链路的转发计数（仅本机/SSH 节点可实时读取）
   local n=$1 tag=$2
   case ${NV[$n.N_MODE]} in
@@ -2684,13 +3113,14 @@ chain_test() { # chain_test 链路 -> 0 通过
   printf '\n%s  %s[%s]%s\n     %s\n' "${BLD}▶ $(proxy_name "$c")${RST}" "$MAG" "$(svc_label "$svc" "$exit")" "$RST" "$(chain_path_plain "$c")"
   if [ -n "${CHAIN_ERR[$c]}" ]; then err "链路配置无效：${CHAIN_ERR[$c]}"; return 1; fi
   ln=$(local_node)
-  h=$(chain_host "$c"); p=$(chain_port "$c"); via="模拟 Surge 连接 $h:$p"
+  h=$(chain_host "$c"); p=$(chain_port "$c")
+  if [ "$svc" = wgtcp ]; then via="模拟 WG-TCP (FakeTCP) 客户端连接 $h:$p"; else via="模拟 Surge 连接 $h:$p"; fi
   if [ "$ln" = "$entry" ] && [ $k -gt 0 ]; then
     b=${ns[1]}
-    case ${hs[0]} in wg) h=$(bb_ip "$b") ;; direct-lan) h=${NV[$b.N_LAN]} ;; *) h=${NV[$b.N_PUB]} ;; esac
+    case ${hs[0]} in wg|wg-tcp) h=$(bb_ip "$b") ;; direct-lan) h=${NV[$b.N_LAN]} ;; *) h=${NV[$b.N_PUB]} ;; esac
     if [ $k -eq 1 ]; then p=$(svc_port "$b" "$svc"); else p=${CV[$c.C_PORT]}; fi
     via="控制端就是入口（本机发出的流量不经过本机转发规则），从第一跳开始测试 $h:$p"
-  elif [ "$ln" = "$exit" ] && [ $k -eq 0 ]; then h=127.0.0.1
+  elif [ "$ln" = "$exit" ] && [ $k -eq 0 ] && [ "$svc" != wgtcp ]; then h=127.0.0.1
   fi
   ip=$(resolve4 "$h")
   echo "     ${DIM}测试方式：$via${RST}"
@@ -2704,6 +3134,21 @@ chain_test() { # chain_test 链路 -> 0 通过
       ok) ok "WireGuard 握手成功，经整条链路到落地延迟 ${BLD}${2}ms${RST}$([ "$3" != - ] && echo "，经落地访问外网正常（TCP 建连 ${3}ms）" || echo "，${YLW}但经落地访问外网失败（检查落地机能否出网 / NAT）${RST}")"; return 0 ;;
       hs) ok "WireGuard 握手成功（落地禁 ping 网关）$([ "$3" != - ] && echo "，经落地访问外网正常（TCP 建连 ${3}ms）")"; return 0 ;;
       *) shift; err "WireGuard 连接失败：$*" ;;
+    esac
+  elif [ "$svc" = wgtcp ]; then
+    if [ -z "${NV[$exit.N_PROBE_PRIV]}" ]; then warn "落地 $exit 缺少探测密钥，请先「同步全部」后再测试"; return 1; fi
+    r=$(probe_wgtcp "$ip" "$p" "${NV[$exit.N_EXIT_WG_PUB]}" "${NV[$exit.N_PROBE_PRIV]}" "$CL_NET.${NV[$exit.N_ID]}.254" "$CL_NET.${NV[$exit.N_ID]}.1")
+    set -- $r
+    case $1 in
+      ok) ok "WG-TCP (FakeTCP) 握手成功，经整条链路到落地延迟 ${BLD}${2}ms${RST}$([ "$3" != - ] && echo "，经落地访问外网正常（TCP 建连 ${3}ms）" || echo "，${YLW}但经落地访问外网失败（检查落地机能否出网 / NAT）${RST}")"; return 0 ;;
+      hs) ok "WG-TCP (FakeTCP) 握手成功（落地禁 ping 网关）$([ "$3" != - ] && echo "，经落地访问外网正常（TCP 建连 ${3}ms）")"; return 0 ;;
+      notun)
+        t0=$(date +%s%N)
+        if timeout 6 bash -c "exec 3<>/dev/tcp/$ip/$p" 2>/dev/null; then
+          t1=$(date +%s%N); ok "TCP 经整条链路连接到落地 WG-TCP 端口成功，耗时 ${BLD}$(( (t1 - t0) / 1000000 ))ms${RST}（控制端无法创建 TUN，未做 WG 内层握手）"; return 0
+        fi
+        err "WG-TCP 端口 TCP 建连失败（超时或被拒绝）" ;;
+      *) shift; err "WG-TCP (FakeTCP) 连接失败：$*" ;;
     esac
   else
     t0=$(date +%s%N)
@@ -2740,18 +3185,27 @@ chain_diagnose() { # chain_diagnose 链路 入口计数(前) 入口计数(后)
   done
   for ((j = 0; j < k; j++)); do
     a=${ns[j]}; b=${ns[j+1]}
-    if [ "${hs[j]}" = wg ]; then
+    if [ "${hs[j]}" = wg ] || [ "${hs[j]}" = wg-tcp ]; then
       hsv=""; local obs_now=$now
       if [ -n "${S[$a.ok]}" ]; then read -r hsv _ <<<"${S[$a.peer.wgr0.${NV[$b.N_WG_PUB]}]:-0}"; obs_now=${S[$a.now]:-$now}; fi
       if [ "${hsv:-0}" = 0 ] && [ -n "${S[$b.ok]}" ]; then read -r hsv _ <<<"${S[$b.peer.wgr0.${NV[$a.N_WG_PUB]}]:-0}"; obs_now=${S[$b.now]:-$now}; fi
       if [ -z "${S[$a.ok]}${S[$b.ok]}" ]; then continue; fi
       st=$(hs_state "${hsv:-0}" "$obs_now")
       if [ "$st" = dead ]; then
-        lst=()
-        local ep1 ep2; ep1=$(peer_endpoint "$a" "$b"); ep2=$(peer_endpoint "$b" "$a")
-        [ -n "$ep1" ] && lst+=("$b 放行 UDP ${ep1##*:}（$a 连接 $ep1）")
-        [ -n "$ep2" ] && lst+=("$a 放行 UDP ${ep2##*:}（$b 连接 $ep2）")
-        hints+=("$a ⇄ $b 的 WireGuard 隧道没有握手：请确认 $(IFS='/'; echo "${lst[*]}")；两端都需已部署最新配置")
+        if [ "${hs[j]}" = wg-tcp ]; then
+          local srv=$b cli=$a
+          [ "$(wgtcp_role "$a" "$b")" = server ] && { srv=$a; cli=$b; }
+          local sid=${NV[$srv.N_ID]} tport=${NV[$srv.N_WG_TCP_PORT]}
+          [ -n "${S[$srv.ok]}" ] && [ "${S[$srv.pt.wgp0]}" != up ] && hints+=("$srv 的 WG-TCP 伪装服务端 wgr-pt-wgp0 未运行：在 $srv 执行 journalctl -u wgr-pt-wgp0 -n 20")
+          [ -n "${S[$cli.ok]}" ] && [ "${S[$cli.pt.wgpc$sid]}" != up ] && hints+=("$cli 的 WG-TCP 伪装客户端 wgr-pt-wgpc$sid 未运行：在 $cli 执行 journalctl -u wgr-pt-wgpc$sid -n 20")
+          hints+=("$a ⇄ $b 的 WG-TCP 伪装隧道没有握手：请确认 $srv 云防火墙放行 ${BLD}TCP $tport${RST}（由 $cli 主动发起 FakeTCP 连接），且两端已部署最新配置")
+        else
+          lst=()
+          local ep1 ep2; ep1=$(peer_endpoint "$a" "$b"); ep2=$(peer_endpoint "$b" "$a")
+          [ -n "$ep1" ] && lst+=("$b 放行 UDP ${ep1##*:}（$a 连接 $ep1）")
+          [ -n "$ep2" ] && lst+=("$a 放行 UDP ${ep2##*:}（$b 连接 $ep2）")
+          hints+=("$a ⇄ $b 的 WireGuard 隧道没有握手：请确认 $(IFS='/'; echo "${lst[*]}")；两端都需已部署最新配置")
+        fi
       fi
     elif [ "${hs[j]}" = direct-lan ]; then
       proto=$(chain_fw_proto "$c")
@@ -2765,6 +3219,10 @@ chain_diagnose() { # chain_diagnose 链路 入口计数(前) 入口计数(后)
   done
   if [ -n "${S[$exit.ok]}" ]; then
     [ "${CV[$c.C_SVC]}" = wg ] && [ "${S[$exit.if.wgc0]}" != up ] && hints+=("落地 $exit 的 WireGuard 落地接口 wgc0 未运行：在 $exit 上执行 wgr check")
+    if [ "${CV[$c.C_SVC]}" = wgtcp ]; then
+      [ "${S[$exit.if.wgc0]}" != up ] && hints+=("落地 $exit 的 WireGuard 落地接口 wgc0 未运行：在 $exit 上执行 wgr check")
+      [ "${S[$exit.pt.wgp1]}" != up ] && hints+=("落地 $exit 的 WG-TCP 伪装服务 wgr-pt-wgp1 未运行：在 $exit 上执行 journalctl -u wgr-pt-wgp1 -n 30")
+    fi
     [ "${CV[$c.C_SVC]}" = ss ] && [ "${S[$exit.svc.ss]}" != up ] && hints+=("落地 $exit 的 Shadowsocks 服务未运行：在 $exit 上执行 journalctl -u wgr-ss -n 30")
     [ "${CV[$c.C_SVC]}" = snell ] && [ "${S[$exit.svc.snell]}" != up ] && hints+=("落地 $exit 的 Snell 服务未运行：在 $exit 上执行 journalctl -u wgr-snell -n 30")
   fi
@@ -2808,7 +3266,7 @@ show_offline_help() {
 
   ${BLD}② 其他机器（推荐）：被控端接入${RST}
      节点管理 → 添加节点 → 选择「无需 SSH，在该机执行一条接入命令」。
-     生成的命令${BLD}只访问控制端${RST}，脚本、配置、shadowsocks-rust / snell-server 全部由控制端提供，
+     生成的命令${BLD}只访问控制端${RST}，脚本、配置、shadowsocks-rust / snell-server / Phantun 全部由控制端提供，
      完全不需要 GitHub，也不需要 SSH。之后控制端的修改会自动同步。
 
   ${BLD}③ 完全手动节点${RST}
@@ -2857,8 +3315,8 @@ uri_enc() { # RFC 3986 percent-encoding（兼容 ASCII 与 UTF-8 中文/emoji）
 proxy_name() { # proxy_name 链路 [客户端]
   local c=$1 k=${2:-} l=${CV[$1.C_LABEL]:-$1}
   l=${l//,/ }; l=${l//=/ }
-  # 第一个客户端（surge）沿用链路名，后加的客户端追加后缀，已有 Surge 配置不受影响
-  [ -n "$k" ] && [ "$k" != surge ] && l="$l-$k"
+  # 第一个客户端（surge/default）沿用链路名，后加的客户端追加后缀，已有 Surge 配置不受影响
+  [ -n "$k" ] && [ "$k" != surge ] && [ "$k" != default ] && l="$l-$k"
   echo "$l"
 }
 
@@ -2913,6 +3371,10 @@ EOF
 }
 surge_snippet() { # 单条链路
   local c=$1
+  if [ "${CV[$c.C_SVC]}" = wgtcp ]; then
+    warn "链路「$(proxy_name "$c")」为 WG-TCP (FakeTCP) 落地，需配合本地 phantun_client 使用（请使用导出菜单选项 5 获取 .conf 与启动命令）"
+    return 0
+  fi
   echo "[Proxy]"; surge_proxies "$c"; echo
   surge_sections "$c"
 }
@@ -2969,9 +3431,19 @@ EOF
   for c in "${CHAINS[@]}"; do [ -z "${CHAIN_ERR[$c]}" ] && surge_sections "$c"; done
 }
 
-client_wgconf() { # 标准 WireGuard 客户端配置
-  local c=$1 k=$2 exit; exit=$(last_of "${CV[$c.C_NODES]}")
+client_wgconf() { # 标准 WireGuard / WG-TCP 客户端配置
+  local c=$1 k=$2 exit ep; exit=$(last_of "${CV[$c.C_NODES]}")
   client_load "$c" "$k"
+  if [ "${CV[$c.C_SVC]}" = wgtcp ]; then
+    ep="127.0.0.1:51820"
+    cat <<EOF
+# WireGuard-TCP (FakeTCP / Phantun) 客户端配置
+# 远端 FakeTCP 入口: $(chain_host "$c"):$(chain_port "$c") (TCP)
+# 请先在本机启动 phantun_client 监听 127.0.0.1:51820，再启动此 WireGuard 配置
+EOF
+  else
+    ep="$(chain_host "$c"):$(chain_port "$c")"
+  fi
   cat <<EOF
 [Interface]
 PrivateKey = $K_PRIV
@@ -2985,8 +3457,42 @@ EOF
   [ -n "$K_PSK" ] && echo "PresharedKey = $K_PSK"
   cat <<EOF
 AllowedIPs = 0.0.0.0/0
-Endpoint = $(chain_host "$c"):$(chain_port "$c")
+Endpoint = $ep
 PersistentKeepalive = 25
+EOF
+}
+
+client_wgtcp_guide() { # WG-TCP 客户端启动指南（Linux / OpenWrt / 旁路由）
+  local c=$1 k=$2 host port; host=$(chain_host "$c"); port=$(chain_port "$c")
+  cat <<EOF
+# ==========================================================
+#  WireGuard-TCP (FakeTCP / Phantun) 客户端接入命令
+#  链路: $(proxy_name "$c" "$k")    远端: $host:$port (纯 TCP)
+#  配套 WireGuard 配置: $CTL/output/$c-$k.conf
+# ==========================================================
+# 1) 安装 phantun_client (Linux x86_64/arm64 静态二进制):
+#    https://github.com/dndx/phantun/releases/tag/$PHANTUN_VER
+#
+# 2) 在客户端开启内核转发与 FakeTCP 伪装 NAT（Linux / OpenWrt 以 root 执行）:
+sysctl -w net.ipv4.ip_forward=1
+sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=1
+iptables -t nat -C POSTROUTING -s 192.168.200.2/32 ! -o wgpc0 -j MASQUERADE 2>/dev/null \\
+  || iptables -t nat -A POSTROUTING -s 192.168.200.2/32 ! -o wgpc0 -j MASQUERADE
+iptables -C FORWARD -i wgpc0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i wgpc0 -j ACCEPT
+iptables -C FORWARD -o wgpc0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -o wgpc0 -j ACCEPT
+#
+# 3) 启动 phantun_client（将本地 WireGuard UDP 伪装为 TCP 连向 $host:$port）:
+phantun_client --ipv4-only --local 127.0.0.1:51820 --remote ${host}:${port} \\
+  --tun wgpc0 --tun-local 192.168.200.1 --tun-peer 192.168.200.2
+#
+# 4) 启动 WireGuard 客户端（Endpoint 已自动指向 127.0.0.1:51820）:
+wg-quick up $c-$k.conf
+#
+# 说明: Surge iOS/Mac 内置 WireGuard 仅支持原生 UDP。
+# Surge / Clash / 小火箭等用户防 UDP QoS 推荐方案:
+#   在服务器之间（如 国内入口 ══WG·TCP══► 海外落地）使用 WG-TCP 骨干伪装，
+#   落地协议选用 Snell 或 Shadowsocks 2022（全平台原生支持，对主动探测静默，全程纯 TCP）
+#   或 WireGuard（国内短距 UDP + 跨境 FakeTCP）。
 EOF
 }
 wg_uri() { # wg_uri 链路 客户端 -> wireguard:// 分享链接（兼容 Surge / Sub-Store / Shadowrocket 等导入）
@@ -3043,7 +3549,7 @@ print_qr() { # print_qr 内容 —— 终端打印二维码
 
 write_outputs() {
   mkdir -p "$CTL/output"; chmod 700 "$CTL/output"
-  rm -f "$CTL/output"/*.conf "$CTL/output/uris.txt" "$CTL/output/sub.txt"
+  rm -f "$CTL/output"/*.conf "$CTL/output"/*-wgtcp.txt "$CTL/output/uris.txt" "$CTL/output/sub.txt"
   surge_full > "$CTL/output/surge.conf"
   surge_snippets_all > "$CTL/output/surge-nodes.conf"
   all_uris > "$CTL/output/uris.txt"
@@ -3054,8 +3560,11 @@ write_outputs() {
   local c k
   for c in "${CHAINS[@]}"; do
     [ -n "${CHAIN_ERR[$c]}" ] && continue
-    [ "${CV[$c.C_SVC]}" = wg ] || continue
-    for k in $(client_list "$c"); do client_wgconf "$c" "$k" > "$CTL/output/$c-$k.conf"; done
+    [ "${CV[$c.C_SVC]}" = wg ] || [ "${CV[$c.C_SVC]}" = wgtcp ] || continue
+    for k in $(client_list "$c"); do
+      client_wgconf "$c" "$k" > "$CTL/output/$c-$k.conf"
+      [ "${CV[$c.C_SVC]}" = wgtcp ] && client_wgtcp_guide "$c" "$k" > "$CTL/output/$c-$k-wgtcp.txt"
+    done
   done
   chmod 600 "$CTL/output"/* 2>/dev/null
 }
@@ -3067,7 +3576,7 @@ mode_label() { case $1 in local) echo "本机" ;; ssh) echo "SSH" ;; agent) echo
 
 print_nodes() {
   if [ ${#NODES[@]} -eq 0 ]; then echo "  ${DIM}（暂无节点）${RST}"; return; fi
-  printf '  %s%s%s%s%s%s%s\n' "$BLD" "$(pad ID 4)" "$(pad 名称 12)" "$(pad 管理 13)" "$(pad '公网 / IX入口' 24)" "$(pad WireGuard 13)" "落地服务$RST"
+  printf '  %s%s%s%s%s%s%s\n' "$BLD" "$(pad ID 4)" "$(pad 名称 12)" "$(pad 管理 13)" "$(pad '公网 / IX入口' 24)" "$(pad WireGuard 20)" "落地服务$RST"
   local n wg ex pub ml
   for n in "${NODES[@]}"; do
     ml=$(mode_label "${NV[$n.N_MODE]}")
@@ -3081,24 +3590,32 @@ print_nodes() {
     else
       pub="${DIM}无公网入口${RST}"
     fi
-    [ "${NV[$n.N_WG]}" = 1 ] && wg="${GRN}✓${RST} :${NV[$n.N_WG_PORT]}" || wg="${DIM}✗ 不部署${RST}"
+    if [ "${NV[$n.N_WG]}" = 1 ]; then
+      wg="${GRN}✓${RST} :${NV[$n.N_WG_PORT]}"
+      [ "${NV[$n.N_WG_TCP]}" = 1 ] && wg+="${MAG}+T:${NV[$n.N_WG_TCP_PORT]}${RST}"
+    else
+      wg="${DIM}✗ 不部署${RST}"
+    fi
     ex=""
     [ "${NV[$n.N_EXIT_WG]}" = 1 ] && ex+="WG:${NV[$n.N_EXIT_WG_PORT]} "
+    [ "${NV[$n.N_EXIT_WGTCP]}" = 1 ] && ex+="WG-TCP:${NV[$n.N_EXIT_WGTCP_PORT]} "
     [ "${NV[$n.N_EXIT_SS]}" = 1 ] && ex+="SS:${NV[$n.N_SS_PORT]} "
     [ "${NV[$n.N_EXIT_SNELL]}" = 1 ] && ex+="Snell${NV[$n.N_SNELL_VER]:-5}:${NV[$n.N_SNELL_PORT]}"
     ex=${ex% }
     printf '  %s%s%s%s%s%s\n' "$(pad "${NV[$n.N_ID]}" 4)" "$(pad "$n" 12)" "$(pad "$ml" 13)" \
-      "$(pad "$pub" 24)" "$(pad "$wg" 13)" "${ex:-${DIM}-${RST}}"
+      "$(pad "$pub" 24)" "$(pad "$wg" 20)" "${ex:-${DIM}-${RST}}"
   done
 }
 
 chain_path_plain() { # 链路示意图（静态）
-  local c=$1 ns hs j s
+  local c=$1 ns hs j s cli="Surge"
   read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
-  s="${DIM}Surge${RST} ─► ${BLD}${ns[0]}${RST}"
+  [ "${CV[$c.C_SVC]}" = wgtcp ] && cli="WG-TCP客户端"
+  s="${DIM}${cli}${RST} ─► ${BLD}${ns[0]}${RST}"
   for ((j = 0; j < ${#hs[@]}; j++)); do
     case ${hs[j]} in
       wg)         s+=" ${GRN}══WG══►${RST} " ;;
+      wg-tcp)     s+=" ${MAG}══WG·TCP══►${RST} " ;;
       direct-lan) s+=" ${YLW}──IX直转──►${RST} " ;;
       *)          s+=" ${CYN}──直转──►${RST} " ;;
     esac
@@ -3139,7 +3656,7 @@ show_topology() {
   echo; echo "${BLD}链路${RST}"; print_chains
   echo; echo "${BLD}普通端口转发${RST}"; print_forwards
   echo
-  echo "${DIM}图例：══WG══► WireGuard 加密隧道   ──直转──► 公网 iptables 直转   ──IX直转──► 内网/IX iptables 直转${RST}"
+  echo "${DIM}图例：══WG·TCP══► WG-TCP 伪装隧道(FakeTCP)   ══WG══► WireGuard UDP 隧道   ──直转──► 公网直转   ──IX直转──► 内网/IX 直转${RST}"
 }
 
 # ============================================================
@@ -3179,34 +3696,55 @@ ask_pub() { # ask_pub 默认值 -> N_PUB
   done
 }
 
-ask_exit() { # 设置 N_EXIT_*（支持 WireGuard / SS2022 / Snell 任意组合）
+ask_exit() { # 设置 N_EXIT_*（支持 WireGuard / WG-TCP / SS2022 / Snell 任意组合）
   echo "  是否作为${BLD}落地机${RST}（流量最终从这台机器出去）？"
   echo "   1) 否，仅做入口/中转"
   echo "   2) WireGuard 落地（Surge 原生 WireGuard，UDP）"
-  echo "   3) Shadowsocks 2022 落地（TCP+UDP，多客户端通用）"
-  echo "   4) Snell 落地（Surge 专属高性能协议，支持 v4 / v5 / v6）"
-  echo "   5) 自定义组合（可同时开启 WG / SS2022 / Snell 中的多个）"
-  local m d=1 cnt=$(( ${N_EXIT_WG:-0} + ${N_EXIT_SS:-0} + ${N_EXIT_SNELL:-0} ))
-  if [ "$cnt" -gt 1 ]; then d=5
+  echo "   3) WireGuard-TCP 伪装落地（FakeTCP / Phantun，纯 TCP 穿透 UDP 封锁与 QoS）"
+  echo "   4) Shadowsocks 2022 落地（TCP+UDP，多客户端通用）"
+  echo "   5) Snell 落地（Surge 专属高性能协议，支持 v4 / v5 / v6）"
+  echo "   6) 自定义组合（可同时开启 WG / WG-TCP / SS2022 / Snell 中的多个）"
+  local m d=1 cnt=$(( ${N_EXIT_WG:-0} + ${N_EXIT_WGTCP:-0} + ${N_EXIT_SS:-0} + ${N_EXIT_SNELL:-0} ))
+  if [ "$cnt" -gt 1 ]; then d=6
   elif [ "${N_EXIT_WG:-0}" = 1 ]; then d=2
-  elif [ "${N_EXIT_SS:-0}" = 1 ]; then d=3
-  elif [ "${N_EXIT_SNELL:-0}" = 1 ]; then d=4
+  elif [ "${N_EXIT_WGTCP:-0}" = 1 ]; then d=3
+  elif [ "${N_EXIT_SS:-0}" = 1 ]; then d=4
+  elif [ "${N_EXIT_SNELL:-0}" = 1 ]; then d=5
   fi
   ask m "请选择" "$d"
   case $m in
-    2) N_EXIT_WG=1; N_EXIT_SS=0; N_EXIT_SNELL=0 ;;
-    3) N_EXIT_WG=0; N_EXIT_SS=1; N_EXIT_SNELL=0 ;;
-    4) N_EXIT_WG=0; N_EXIT_SS=0; N_EXIT_SNELL=1 ;;
-    5) if yesno "  开启 WireGuard 落地？"        "$([ "${N_EXIT_WG:-0}" = 1 ] && echo y || echo n)"; then N_EXIT_WG=1; else N_EXIT_WG=0; fi
-       if yesno "  开启 Shadowsocks 2022 落地？" "$([ "${N_EXIT_SS:-0}" = 1 ] && echo y || echo n)"; then N_EXIT_SS=1; else N_EXIT_SS=0; fi
-       if yesno "  开启 Snell 落地？"            "$([ "${N_EXIT_SNELL:-0}" = 1 ] && echo y || echo n)"; then N_EXIT_SNELL=1; else N_EXIT_SNELL=0; fi ;;
-    *) N_EXIT_WG=0; N_EXIT_SS=0; N_EXIT_SNELL=0 ;;
+    2) N_EXIT_WG=1; N_EXIT_WGTCP=0; N_EXIT_SS=0; N_EXIT_SNELL=0 ;;
+    3) N_EXIT_WG=0; N_EXIT_WGTCP=1; N_EXIT_SS=0; N_EXIT_SNELL=0 ;;
+    4) N_EXIT_WG=0; N_EXIT_WGTCP=0; N_EXIT_SS=1; N_EXIT_SNELL=0 ;;
+    5) N_EXIT_WG=0; N_EXIT_WGTCP=0; N_EXIT_SS=0; N_EXIT_SNELL=1 ;;
+    6) if yesno "  开启 WireGuard 落地（UDP）？"             "$([ "${N_EXIT_WG:-0}" = 1 ] && echo y || echo n)"; then N_EXIT_WG=1; else N_EXIT_WG=0; fi
+       if yesno "  开启 WireGuard-TCP 伪装落地（FakeTCP）？" "$([ "${N_EXIT_WGTCP:-0}" = 1 ] && echo y || echo n)"; then N_EXIT_WGTCP=1; else N_EXIT_WGTCP=0; fi
+       if yesno "  开启 Shadowsocks 2022 落地？"             "$([ "${N_EXIT_SS:-0}" = 1 ] && echo y || echo n)"; then N_EXIT_SS=1; else N_EXIT_SS=0; fi
+       if yesno "  开启 Snell 落地？"                        "$([ "${N_EXIT_SNELL:-0}" = 1 ] && echo y || echo n)"; then N_EXIT_SNELL=1; else N_EXIT_SNELL=0; fi ;;
+    *) N_EXIT_WG=0; N_EXIT_WGTCP=0; N_EXIT_SS=0; N_EXIT_SNELL=0 ;;
   esac
   local excl=("${N_SSH_PORT:-22}")
   [ "${N_WG:-0}" = 1 ] && [ -n "${N_WG_PORT:-}" ] && excl+=("$N_WG_PORT")
+  [ "${N_WG:-0}" = 1 ] && [ "${N_WG_TCP:-0}" = 1 ] && [ -n "${N_WG_TCP_PORT:-}" ] && excl+=("$N_WG_TCP_PORT")
   if [ "$N_EXIT_WG" = 1 ]; then
     ask_port N_EXIT_WG_PORT "WireGuard 落地监听 UDP 端口" "${N_EXIT_WG_PORT:-51821}" "${excl[@]}"
     excl+=("$N_EXIT_WG_PORT")
+  fi
+  if [ "$N_EXIT_WGTCP" = 1 ]; then
+    ask_port N_EXIT_WGTCP_PORT "WireGuard-TCP 伪装落地监听 TCP 端口（建议 51823 或 443）" "${N_EXIT_WGTCP_PORT:-51823}" "${excl[@]}"
+    excl+=("$N_EXIT_WGTCP_PORT")
+    if [ "$N_EXIT_WG" != 1 ]; then
+      # 仅开启 WG-TCP 落地时，wgc0 仅监听本机内部 UDP 端口（无需公网放行）
+      if [ -z "${N_EXIT_WG_PORT:-}" ] || [ "$N_EXIT_WG_PORT" = "$N_EXIT_WGTCP_PORT" ] || [ "$N_EXIT_WG_PORT" = "${N_WG_PORT:-}" ]; then
+        N_EXIT_WG_PORT=$(free_port 51821)
+        while [[ " ${excl[*]} " == *" $N_EXIT_WG_PORT "* ]]; do N_EXIT_WG_PORT=$((N_EXIT_WG_PORT + 1)); done
+      fi
+      excl+=("$N_EXIT_WG_PORT")
+    fi
+    info "WG-TCP 落地使用 Phantun 无状态 FakeTCP（无 TCP-over-TCP 熔断），对外仅暴露 TCP $N_EXIT_WGTCP_PORT"
+    info "${DIM}客户端提示：Linux/OpenWrt 配合 phantun_client 即可直连；Surge/Clash/小火箭用户推荐用「══WG·TCP══► 骨干伪装 + SS2022/Snell/WG 落地」${RST}"
+  fi
+  if [ "$N_EXIT_WG" = 1 ] || [ "$N_EXIT_WGTCP" = 1 ]; then
     if [ -z "$N_EXIT_WG_PRIV" ]; then N_EXIT_WG_PRIV=$(wg genkey); N_EXIT_WG_PUB=$(printf '%s' "$N_EXIT_WG_PRIV" | wg pubkey); fi
     if [ -z "$N_PROBE_PRIV" ]; then N_PROBE_PRIV=$(wg genkey); N_PROBE_PUB=$(printf '%s' "$N_PROBE_PRIV" | wg pubkey); fi
   fi
@@ -3282,11 +3820,19 @@ ask_wg() {
     N_WG=1
   else
     N_WG=0
+    N_WG_TCP=0
   fi
   if [ "$N_WG" = 1 ]; then
     ask_port N_WG_PORT "WireGuard 骨干隧道监听 UDP 端口" "${N_WG_PORT:-51820}" "${N_SSH_PORT:-22}"
     if [ -z "$N_WG_PRIV" ]; then N_WG_PRIV=$(wg genkey); N_WG_PUB=$(printf '%s' "$N_WG_PRIV" | wg pubkey); fi
     N_MTU=${N_MTU:-1380}
+    local td=n; [ "${N_WG_TCP:-0}" = 1 ] && td=y
+    if yesno "同时开启 WireGuard-TCP 伪装？（FakeTCP / Phantun，把 WG UDP 伪装成 TCP，穿透运营商 UDP QoS/封锁）" "$td"; then
+      N_WG_TCP=1
+      ask_port N_WG_TCP_PORT "WireGuard-TCP 伪装监听 TCP 端口（建议 51822 或 443）" "${N_WG_TCP_PORT:-51822}" "${N_SSH_PORT:-22}" "$N_WG_PORT"
+    else
+      N_WG_TCP=0
+    fi
   fi
 }
 
@@ -3391,7 +3937,7 @@ node_edit() {
   node_pick "选择要编辑的节点" || return
   node_load "$PICKED"
   echo "   1) 管理方式 / 中转接入   2) 公网入站地址   3) 内网/IX 地址（当前 ${N_LAN:-无}）"
-  echo "   4) WireGuard 开关/端口   5) 落地服务       6) 骨干隧道 MTU（当前 ${N_MTU:-1380}）"
+  echo "   4) WireGuard / WG-TCP 伪装   5) 落地服务       6) 骨干隧道 MTU（当前 ${N_MTU:-1380}）"
   local m; ask m "要修改哪一项" 1
   case $m in
     1) [ "$N_MODE" = local ] && { warn "本机节点无需切换"; return; }
@@ -3518,6 +4064,7 @@ chain_add() {
   # 落地服务
   local svc="" svcs=() slabs=()
   [ "${NV[$exit.N_EXIT_WG]}" = 1 ]    && { svcs+=(wg);    slabs+=("WireGuard（Surge 原生 UDP）"); }
+  [ "${NV[$exit.N_EXIT_WGTCP]}" = 1 ] && { svcs+=(wgtcp); slabs+=("WireGuard-TCP 伪装落地（FakeTCP 纯 TCP 穿透，需 phantun_client）"); }
   [ "${NV[$exit.N_EXIT_SS]}" = 1 ]    && { svcs+=(ss);    slabs+=("Shadowsocks 2022（TCP+UDP）"); }
   [ "${NV[$exit.N_EXIT_SNELL]}" = 1 ] && { svcs+=(snell); slabs+=("Snell v${NV[$exit.N_SNELL_VER]:-5}（Surge 高性能协议）"); }
   if [ ${#svcs[@]} -eq 0 ]; then
@@ -3532,12 +4079,15 @@ chain_add() {
     if ! [[ $sm =~ ^[0-9]+$ ]] || [ "$sm" -lt 1 ] || [ "$sm" -gt ${#svcs[@]} ]; then sm=1; fi
     svc=${svcs[$((sm - 1))]}
   fi
-  # 每一跳的传输方式（支持 WireGuard / 公网直转 / 内网IX直转）
+  # 每一跳的传输方式（支持 WG-TCP 伪装 / WireGuard / 公网直转 / 内网IX直转）
   local hs=() j a b opts=() labs=() m
   for ((j = 0; j < k; j++)); do
     a=${ns[j]}; b=${ns[j+1]}; opts=(); labs=()
+    if hop_ok "$a" "$b" wg-tcp; then
+      opts+=(wg-tcp); labs+=("WireGuard-TCP 伪装隧道（FakeTCP，防运营商 UDP QoS/封锁，推荐跨境段）")
+    fi
     if hop_ok "$a" "$b" wg; then
-      opts+=(wg); labs+=("WireGuard 隧道（加密 + 抗 NAT，推荐跨境/公网段）")
+      opts+=(wg); labs+=("WireGuard 隧道（原生 UDP，加密 + 抗 NAT）")
     fi
     if hop_ok "$a" "$b" direct-lan; then
       opts+=(direct-lan); labs+=("iptables 内网/IX 直转 → ${NV[$b.N_LAN]}（零额外开销，适合前置机直连 IX 机）")
@@ -3554,6 +4104,9 @@ chain_add() {
     else
       echo "  第 $((j + 1)) 跳 ${BLD}$a → $b${RST}："
       local oi; for ((oi = 0; oi < ${#opts[@]}; oi++)); do echo "     $((oi + 1))) ${labs[oi]}"; done
+      if hop_ok "$a" "$b" wg && ! hop_ok "$a" "$b" wg-tcp; then
+        echo "     ${DIM}提示：在「节点管理 → 编辑节点 → WireGuard / WG-TCP 伪装」为 $a 和 $b 开启伪装后，此处可选 WG-TCP${RST}"
+      fi
       ask m "选择" 1
       if ! [[ $m =~ ^[0-9]+$ ]] || [ "$m" -lt 1 ] || [ "$m" -gt ${#opts[@]} ]; then m=1; fi
       hs+=("${opts[$((m - 1))]}")
@@ -3566,25 +4119,30 @@ chain_add() {
   C_NAME=$name; C_NODES="${ns[*]}"; C_HOPS="${hs[*]}"; C_SVC=$svc
   if [ $k -gt 0 ]; then
     local pexcl=()
-    for n in "${ns[@]}"; do pexcl+=("${NV[$n.N_SSH_PORT]:-22}"); [ "${NV[$n.N_WG]}" = 1 ] && pexcl+=("${NV[$n.N_WG_PORT]}")
-      [ "${NV[$n.N_EXIT_WG]}" = 1 ] && pexcl+=("${NV[$n.N_EXIT_WG_PORT]}"); [ "${NV[$n.N_EXIT_SS]}" = 1 ] && pexcl+=("${NV[$n.N_SS_PORT]}")
+    for n in "${ns[@]}"; do pexcl+=("${NV[$n.N_SSH_PORT]:-22}")
+      [ "${NV[$n.N_WG]}" = 1 ] && pexcl+=("${NV[$n.N_WG_PORT]}")
+      [ "${NV[$n.N_WG]}" = 1 ] && [ "${NV[$n.N_WG_TCP]}" = 1 ] && pexcl+=("${NV[$n.N_WG_TCP_PORT]}")
+      { [ "${NV[$n.N_EXIT_WG]}" = 1 ] || [ "${NV[$n.N_EXIT_WGTCP]}" = 1 ]; } && [ -n "${NV[$n.N_EXIT_WG_PORT]}" ] && pexcl+=("${NV[$n.N_EXIT_WG_PORT]}")
+      [ "${NV[$n.N_EXIT_WGTCP]}" = 1 ] && pexcl+=("${NV[$n.N_EXIT_WGTCP_PORT]}")
+      [ "${NV[$n.N_EXIT_SS]}" = 1 ] && pexcl+=("${NV[$n.N_SS_PORT]}")
       [ "${NV[$n.N_EXIT_SNELL]}" = 1 ] && pexcl+=("${NV[$n.N_SNELL_PORT]}"); done
     local dp; dp=$(free_port 30001)
-    ask_port C_PORT "入口监听端口（Surge 连接 $entry 的端口，中转机也使用此端口）" "$dp" "${pexcl[@]}"
+    ask_port C_PORT "入口监听端口（客户端连接 $entry 的端口，中转机也使用此端口）" "$dp" "${pexcl[@]}"
   fi
-  ask C_LABEL "在 Surge 中显示的节点名（可中文/emoji）" "$name"
+  ask C_LABEL "节点显示名称（可中文/emoji）" "$name"
   C_LABEL=${C_LABEL//\'/}
-  if [ "$svc" = wg ]; then C_DNS="1.1.1.1, 8.8.8.8"; C_MTU=1280; fi
+  if [ "$svc" = wg ] || [ "$svc" = wgtcp ]; then C_DNS="1.1.1.1, 8.8.8.8"; C_MTU=1280; fi
   if [ "$svc" = snell ]; then C_SNELL_REUSE=true; C_SNELL_TFO=false; fi
   # 预览
   CV[$C_NAME.C_NODES]=$C_NODES; CV[$C_NAME.C_HOPS]=$C_HOPS; CV[$C_NAME.C_SVC]=$C_SVC; CV[$C_NAME.C_PORT]=$C_PORT; CV[$C_NAME.C_LABEL]=$C_LABEL
   echo; echo "  预览：$(chain_path_plain "$C_NAME")"
-  echo "  落地服务：$(svc_label "$svc" "$exit")   Surge 连接地址：${NV[$entry.N_PUB]}:$(chain_port "$C_NAME")"
+  echo "  落地服务：$(svc_label "$svc" "$exit")   客户端连接地址：${NV[$entry.N_PUB]}:$(chain_port "$C_NAME")"
   yesno "确认创建？" y || return 1
   chain_save
   local newc=$C_NAME
   CHAINS+=("$newc")
   [ "$svc" = wg ] && client_create "$newc" surge
+  [ "$svc" = wgtcp ] && client_create "$newc" default
   mark_dirty; load_all
   ok "已创建链路 ${BLD}$newc${RST}"
 }
@@ -3612,17 +4170,17 @@ chain_edit() {
   chain_load "$PICKED"
   echo "   1) Surge 显示名称（当前 ${C_LABEL:-$C_NAME}）"
   echo "   2) 客户端连接地址（当前 $(chain_host "$PICKED")，可改为域名）"
-  [ "$C_SVC" = wg ] && echo "   3) 客户端 DNS（当前 $C_DNS）     4) 客户端 MTU（当前 $C_MTU）"
+  { [ "$C_SVC" = wg ] || [ "$C_SVC" = wgtcp ]; } && echo "   3) 客户端 DNS（当前 $C_DNS）     4) 客户端 MTU（当前 $C_MTU）"
   [ "$C_SVC" = snell ] && echo "   3) 连接复用 reuse（当前 ${C_SNELL_REUSE:-true}）   4) TCP Fast Open tfo（当前 ${C_SNELL_TFO:-false}）"
   local m a; ask m "修改哪一项" 1
   case $m in
     1) ask C_LABEL "显示名称" "${C_LABEL:-$C_NAME}"; C_LABEL=${C_LABEL//\'/} ;;
     2) ask a "连接地址（留空恢复为入口公网地址）" "$C_ENTRY_ADDR"; C_ENTRY_ADDR=$a ;;
-    3) if [ "$C_SVC" = wg ]; then ask C_DNS "DNS" "$C_DNS"
+    3) if [ "$C_SVC" = wg ] || [ "$C_SVC" = wgtcp ]; then ask C_DNS "DNS" "$C_DNS"
        elif [ "$C_SVC" = snell ]; then
          if yesno "开启连接复用 reuse？（推荐开启，提升性能）" "$([ "${C_SNELL_REUSE:-true}" = true ] && echo y || echo n)"; then C_SNELL_REUSE=true; else C_SNELL_REUSE=false; fi
        else return; fi ;;
-    4) if [ "$C_SVC" = wg ]; then ask a "MTU" "$C_MTU"; [[ $a =~ ^[0-9]+$ ]] && C_MTU=$a
+    4) if [ "$C_SVC" = wg ] || [ "$C_SVC" = wgtcp ]; then ask a "MTU" "$C_MTU"; [[ $a =~ ^[0-9]+$ ]] && C_MTU=$a
        elif [ "$C_SVC" = snell ]; then
          if yesno "开启 TCP Fast Open（tfo）？（部分国内线路可能丢弃 TFO 包）" "$([ "${C_SNELL_TFO:-false}" = true ] && echo y || echo n)"; then C_SNELL_TFO=true; else C_SNELL_TFO=false; fi
        else return; fi ;;
@@ -3633,21 +4191,25 @@ chain_edit() {
 }
 
 chain_client_add() {
-  load_all; title "为链路添加 WireGuard 客户端"
-  echo "  ${DIM}同一份 WireGuard 配置不能在多台设备同时使用，iPhone、Mac 请各建一个客户端。${RST}"
+  load_all; title "为链路添加 WireGuard / WG-TCP 客户端"
+  echo "  ${DIM}同一份 WireGuard 配置不能在多台设备同时使用，iPhone、Mac、路由器请各建一个客户端。${RST}"
   chain_pick "选择链路" || return
-  [ "${CV[$PICKED.C_SVC]}" = wg ] || { warn "$(svc_label "${CV[$PICKED.C_SVC]}") 链路无需单独客户端，多设备可共用同一配置"; return; }
+  if [ "${CV[$PICKED.C_SVC]}" != wg ] && [ "${CV[$PICKED.C_SVC]}" != wgtcp ]; then
+    warn "$(svc_label "${CV[$PICKED.C_SVC]}") 链路无需单独客户端，多设备可共用同一配置"; return
+  fi
   echo "  现有客户端：$(client_list "$PICKED" | tr '\n' ' ')"
-  local k; ask k "新客户端名称（如 iphone、mac）"
+  local k; ask k "新客户端名称（如 iphone、mac、openwrt）"
   valid_name "$k" || { err "名称无效"; return; }
   [ -f "$CTL/clients/$PICKED/$k.env" ] && { err "已存在"; return; }
   client_create "$PICKED" "$k" && { mark_dirty; ok "已添加客户端 $k，需同步落地机后生效"; }
 }
 
 chain_client_del() {
-  load_all; title "删除 WireGuard 客户端"
+  load_all; title "删除 WireGuard / WG-TCP 客户端"
   chain_pick "选择链路" || return
-  [ "${CV[$PICKED.C_SVC]}" = wg ] || { warn "$(svc_label "${CV[$PICKED.C_SVC]}") 链路没有独立客户端"; return; }
+  if [ "${CV[$PICKED.C_SVC]}" != wg ] && [ "${CV[$PICKED.C_SVC]}" != wgtcp ]; then
+    warn "$(svc_label "${CV[$PICKED.C_SVC]}") 链路没有独立客户端"; return
+  fi
   local list; list=$(client_list "$PICKED" | tr '\n' ' ')
   echo "  现有客户端：$list"
   local k; ask k "要删除的客户端名称"
@@ -3683,7 +4245,9 @@ fwd_add() {
   case $m in 2) proto=tcp ;; 3) proto=udp ;; *) proto=both ;; esac
   local excl=("${NV[$n.N_SSH_PORT]:-22}")
   [ "${NV[$n.N_WG]}" = 1 ] && excl+=("${NV[$n.N_WG_PORT]}")
-  [ "${NV[$n.N_EXIT_WG]}" = 1 ] && excl+=("${NV[$n.N_EXIT_WG_PORT]}")
+  [ "${NV[$n.N_WG]}" = 1 ] && [ "${NV[$n.N_WG_TCP]}" = 1 ] && excl+=("${NV[$n.N_WG_TCP_PORT]}")
+  { [ "${NV[$n.N_EXIT_WG]}" = 1 ] || [ "${NV[$n.N_EXIT_WGTCP]}" = 1 ]; } && [ -n "${NV[$n.N_EXIT_WG_PORT]}" ] && excl+=("${NV[$n.N_EXIT_WG_PORT]}")
+  [ "${NV[$n.N_EXIT_WGTCP]}" = 1 ] && excl+=("${NV[$n.N_EXIT_WGTCP_PORT]}")
   [ "${NV[$n.N_EXIT_SS]}" = 1 ] && excl+=("${NV[$n.N_SS_PORT]}")
   [ "${NV[$n.N_EXIT_SNELL]}" = 1 ] && excl+=("${NV[$n.N_SNELL_PORT]}")
   ask_port lp "本机监听端口" "$(free_port 40001)" "${excl[@]}"
@@ -3782,11 +4346,13 @@ menu_deploy() {
 
 show_all_uris_view() { # 交互展示全部链路的 wireguard:// · ss:// · Snell 节点导入行
   write_outputs
-  local c k exit idx=0 skipped=()
+  local c k exit idx=0 skipped=() wgtcp_c=()
   for c in "${CHAINS[@]}"; do
     if [ -n "${CHAIN_ERR[$c]}" ]; then skipped+=("$c"); continue; fi
     exit=$(last_of "${CV[$c.C_NODES]}")
-    if [ "${CV[$c.C_SVC]}" = wg ]; then
+    if [ "${CV[$c.C_SVC]}" = wgtcp ]; then
+      wgtcp_c+=("$(proxy_name "$c")")
+    elif [ "${CV[$c.C_SVC]}" = wg ]; then
       for k in $(client_list "$c"); do
         idx=$((idx + 1))
         printf '  %s %s  %s[WireGuard · 客户端 %s]%s\n' "${DIM}$idx.${RST}" "${BLD}$(proxy_name "$c" "$k")${RST}" "$MAG" "$k" "$RST"
@@ -3797,7 +4363,8 @@ show_all_uris_view() { # 交互展示全部链路的 wireguard:// · ss:// · Sn
     fi
   done
   [ ${#skipped[@]} -gt 0 ] && warn "已跳过无效链路：${skipped[*]}"
-  if [ $idx -eq 0 ]; then warn "还没有有效链路"; return 1; fi
+  [ ${#wgtcp_c[@]} -gt 0 ] && info "WG-TCP (FakeTCP) 落地链路（${wgtcp_c[*]}）需搭配本地 phantun_client 使用，请用选项 2 或 5 导出 .conf 与启动命令"
+  if [ $idx -eq 0 ]; then [ ${#wgtcp_c[@]} -eq 0 ] && warn "还没有有效链路"; return 0; fi
   echo; hr
   cat "$CTL/output/uris.txt"
   hr
@@ -3837,6 +4404,16 @@ show_chain_uri_qr() { # 指定链路的分享链接 / 节点行 + 二维码
         echo
         print_qr "$u"
       done ;;
+    wgtcp)
+      write_outputs
+      local k conf
+      for k in $(client_list "$PICKED"); do
+        conf=$(client_wgconf "$PICKED" "$k")
+        echo; echo "${BLD}# $(proxy_name "$PICKED" "$k")${RST} ${DIM}(WG-TCP FakeTCP · 客户端 $k · 配置文件 $CTL/output/$PICKED-$k.conf)${RST}"
+        printf '%s\n' "$conf"
+        echo; echo "${BLD}# phantun_client 配套接入命令${RST} ${DIM}($CTL/output/$PICKED-$k-wgtcp.txt)${RST}"
+        client_wgtcp_guide "$PICKED" "$k"
+      done ;;
     ss)
       u=$(ss_uri "$PICKED")
       echo; echo "${BLD}# $(proxy_name "$PICKED")${RST} ${DIM}(SS2022)${RST}"
@@ -3858,10 +4435,10 @@ menu_surge() {
   while :; do
     load_all; cls; title "Surge 配置 / 客户端导出"; echo; print_chains; echo
     echo "  1) 分享链接 / 节点行（全部链路：wireguard:// · ss:// · Snell，可直接导入 / 转换）"
-    echo "  2) 分享链接 + 二维码（指定链路：wireguard:// / ss:// / Snell）"
+    echo "  2) 分享链接 + 二维码（指定链路：wireguard:// / ss:// / Snell / WG-TCP）"
     echo "  3) Surge 节点片段（[Proxy] + [WireGuard ...]，粘贴到现有配置）"
     echo "  4) 完整 Surge 配置文件（新建配置直接导入）"
-    echo "  5) 标准 WireGuard 配置 + 二维码（.conf，官方 WireGuard 客户端用）"
+    echo "  5) 标准 WireGuard / WG-TCP 客户端配置（.conf + phantun_client 接入指南）"
     echo "  6) Base64 订阅内容（全部节点行 Base64，供 Sub-Store 等导入）"
     echo "  0) 返回"
     local m; ask m "请选择" 1
@@ -3879,7 +4456,7 @@ menu_surge() {
            case $a in
              ""|全部|all|0)
                if [ -s "$CTL/output/uris.txt" ]; then echo; surge_snippets_all; hr; ok "已保存到 $CTL/output/surge-nodes.conf"
-               else warn "还没有有效链路"; fi ;;
+               else warn "还没有可直接导入 Surge 的有效链路（WG-TCP 落地请使用选项 5）"; fi ;;
              *)
                if [[ $a =~ ^[0-9]+$ ]] && [ "$a" -ge 1 ] && [ "$a" -le ${#CHAINS[@]} ]; then
                  local pc=${CHAINS[$((a - 1))]}
@@ -3897,7 +4474,8 @@ menu_surge() {
          pause ;;
       5) chain_pick "选择链路" && {
            if [ -n "${CHAIN_ERR[$PICKED]}" ]; then err "链路 $PICKED 无效：${CHAIN_ERR[$PICKED]}"
-           elif [ "${CV[$PICKED.C_SVC]}" != wg ]; then warn "该链路是 $(svc_label "${CV[$PICKED.C_SVC]}" "$(last_of "${CV[$PICKED.C_NODES]}")")，请使用选项 1/2/3 导出"
+           elif [ "${CV[$PICKED.C_SVC]}" != wg ] && [ "${CV[$PICKED.C_SVC]}" != wgtcp ]; then
+             warn "该链路是 $(svc_label "${CV[$PICKED.C_SVC]}" "$(last_of "${CV[$PICKED.C_NODES]}")")，请使用选项 1/2/3 导出"
            else
              write_outputs
              local k conf
@@ -3906,7 +4484,12 @@ menu_surge() {
                echo; echo "${BLD}# 客户端 $k${RST} ${DIM}($CTL/output/$PICKED-$k.conf)${RST}"
                printf '%s\n' "$conf"
                echo
-               print_qr "$conf"
+               if [ "${CV[$PICKED.C_SVC]}" = wgtcp ]; then
+                 echo "${BLD}# phantun_client 配套命令${RST} ${DIM}($CTL/output/$PICKED-$k-wgtcp.txt)${RST}"
+                 client_wgtcp_guide "$PICKED" "$k"
+               else
+                 print_qr "$conf"
+               fi
              done
            fi; }
          pause ;;
@@ -3952,6 +4535,7 @@ parse_status() {
         NOW)    S[$n.now]=$a ;;
         IF)     S[$n.if.$a]=$b ;;
         SVC)    S[$n.svc.$a]=$b ;;
+        PT)     S[$n.pt.$a]=$b ;;
         RULES)  S[$n.rules]=$a ;;
         PEER)   S[$n.peer.$a.$b]="$c $e $f $g" ;;
         FWD)    S[$n.fwd.$a]="$b $c" ;;
@@ -4011,6 +4595,7 @@ render_dashboard() {
       st="${GRN}● 在线${RST}"
       comp=""
       [ -n "${S[$n.if.wgr0]}" ] && { [ "${S[$n.if.wgr0]}" = up ] && comp+="${GRN}骨干WG✓${RST} " || comp+="${RED}骨干WG✗${RST} "; }
+      [ -n "${S[$n.svc.pt]}" ] && { [ "${S[$n.svc.pt]}" = up ] && comp+="${MAG}WG-TCP✓${RST} " || comp+="${RED}WG-TCP✗${RST} "; }
       [ -n "${S[$n.if.wgc0]}" ] && { [ "${S[$n.if.wgc0]}" = up ] && comp+="${GRN}落地WG✓${RST} " || comp+="${RED}落地WG✗${RST} "; }
       [ -n "${S[$n.svc.ss]}" ] && { [ "${S[$n.svc.ss]}" = up ] && comp+="${GRN}SS✓${RST} " || comp+="${RED}SS✗${RST} "; }
       [ -n "${S[$n.svc.snell]}" ] && { [ "${S[$n.svc.snell]}" = up ] && comp+="${GRN}Snell✓${RST} " || comp+="${RED}Snell✗${RST} "; }
@@ -4033,11 +4618,15 @@ render_dashboard() {
 
   # ---- 骨干隧道 ----
   local c ns hs j a b k pairs=() p seen=" "
+  declare -A _pair_tcp=()
   for c in "${CHAINS[@]}"; do
     [ -n "${CHAIN_ERR[$c]}" ] && continue
     read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
     for ((j = 0; j < ${#hs[@]}; j++)); do
-      [ "${hs[j]}" = wg ] || continue
+      [ "${hs[j]}" = wg ] || [ "${hs[j]}" = wg-tcp ] || continue
+      if [ "${hs[j]}" = wg-tcp ]; then
+        _pair_tcp["${ns[j]}~${ns[j+1]}"]=1; _pair_tcp["${ns[j+1]}~${ns[j]}"]=1
+      fi
       p="${ns[j]} ${ns[j+1]}"
       [[ $seen == *" ${ns[j]}~${ns[j+1]} "* || $seen == *" ${ns[j+1]}~${ns[j]} "* ]] && continue
       seen+="${ns[j]}~${ns[j+1]} "; pairs+=("$p")
@@ -4045,14 +4634,16 @@ render_dashboard() {
   done
   if [ ${#pairs[@]} -gt 0 ]; then
     echo; echo "${BLD}▌WireGuard 骨干隧道${RST}"
-    local obs other info hsv rx tx ep stt lat
+    local obs other info hsv rx tx ep stt lat plbl
     for p in "${pairs[@]}"; do
       read -r a b <<<"$p"
+      plbl="$a ⇄ $b"
+      [ -n "${_pair_tcp["$a~$b"]:-}" ] && plbl+=" ${MAG}[TCP]${RST}"
       obs=""; other=""
       if [ -n "${S[$a.ok]}" ]; then obs=$a; other=$b; elif [ -n "${S[$b.ok]}" ]; then obs=$b; other=$a; fi
       lat=${S[$a.ping.$(bb_ip "$b")]:-${S[$b.ping.$(bb_ip "$a")]}}
       if [ -z "$obs" ]; then
-        printf '  %s %s\n' "$(pad "$a ⇄ $b" 20)" "${DIM}两端都无法采集${RST}"; continue
+        printf '  %s %s\n' "$(pad "$plbl" 26)" "${DIM}两端都无法采集${RST}"; continue
       fi
       info=${S[$obs.peer.wgr0.${NV[$other.N_WG_PUB]}]:-}
       read -r hsv rx tx ep <<<"$info"
@@ -4063,7 +4654,7 @@ render_dashboard() {
         stale) stt="${YLW}● 空闲${RST}" ;;
         *)     stt="${RED}✗ 未握手${RST}" ;;
       esac
-      printf '  %s%s %s  ↑ %s  ↓ %s  延迟 %s\n' "$(pad "$a ⇄ $b" 20)" "$(pad "$stt" 11)" \
+      printf '  %s%s %s  ↑ %s  ↓ %s  延迟 %s\n' "$(pad "$plbl" 26)" "$(pad "$stt" 11)" \
         "$(pad "握手 $(fmt_ago "${hsv:-0}" "$nnow")" 14)" "$(pad "$(human "${tx:-0}")" 11)" "$(pad "$(human "${rx:-0}")" 11)" "$(lat_str "$lat")"
     done
   fi
@@ -4077,7 +4668,8 @@ render_dashboard() {
     k=$(( ${#ns[@]} - 1 )); entry=${ns[0]}; exit=${ns[k]}
     printf '  %s  %s[%s]%s  %s%s:%s%s\n' "${BLD}$(proxy_name "$c")${RST}" "$MAG" "$(svc_label "${CV[$c.C_SVC]}" "$exit")" "$RST" "$DIM" "$(chain_host "$c")" "$(chain_port "$c")" "$RST"
     if [ -n "${CHAIN_ERR[$c]}" ]; then echo "     ${RED}⚠ 链路无效：${CHAIN_ERR[$c]}${RST}"; continue; fi
-    local line="     ${DIM}Surge${RST} ─► ${BLD}$entry${RST}"
+    local cli_tag="Surge"; [ "${CV[$c.C_SVC]}" = wgtcp ] && cli_tag="WG-TCP客户端"
+    local line="     ${DIM}${cli_tag}${RST} ─► ${BLD}$entry${RST}"
     for ((j = 0; j < k; j++)); do
       a=${ns[j]}; b=${ns[j+1]}
       if [ "${hs[j]}" = wg ]; then
@@ -4085,6 +4677,11 @@ render_dashboard() {
         read -r hsv2 _ <<<"${S[$a.peer.wgr0.${NV[$b.N_WG_PUB]}]:-${S[$b.peer.wgr0.${NV[$a.N_WG_PUB]}]:-0}}"
         if [ "$(hs_state "${hsv2:-0}" "$now")" = dead ]; then seg="${RED}══WG ✗══►${RST}"
         else seg="${GRN}══WG${RST} $(lat_str "${S[$a.ping.$tgt]}") ${GRN}══►${RST}"; fi
+      elif [ "${hs[j]}" = wg-tcp ]; then
+        tgt=$(bb_ip "$b")
+        read -r hsv2 _ <<<"${S[$a.peer.wgr0.${NV[$b.N_WG_PUB]}]:-${S[$b.peer.wgr0.${NV[$a.N_WG_PUB]}]:-0}}"
+        if [ "$(hs_state "${hsv2:-0}" "$now")" = dead ]; then seg="${RED}══WG·TCP ✗══►${RST}"
+        else seg="${MAG}══WG·TCP${RST} $(lat_str "${S[$a.ping.$tgt]}") ${MAG}══►${RST}"; fi
       elif [ "${hs[j]}" = direct-lan ]; then
         tgt=$(res_cached "${NV[$b.N_LAN]}")
         seg="${YLW}──IX直转${RST} $(lat_str "${S[$a.ping.$tgt]}") ${YLW}──►${RST}"
@@ -4099,7 +4696,7 @@ render_dashboard() {
     up=""; dn=""
     if [ $k -gt 0 ] && [ -n "${S[$entry.fwd.chain:$c]}" ]; then
       read -r up dn <<<"${S[$entry.fwd.chain:$c]}"
-    elif [ "${CV[$c.C_SVC]}" = wg ] && [ -n "${S[$exit.ok]}" ]; then
+    elif { [ "${CV[$c.C_SVC]}" = wg ] || [ "${CV[$c.C_SVC]}" = wgtcp ]; } && [ -n "${S[$exit.ok]}" ]; then
       up=0; dn=0
       for cl in $(client_list "$c"); do
         client_load "$c" "$cl"; read -r _ rx tx _ <<<"${S[$exit.peer.wgc0.$K_PUB]:-0 0 0 -}"
@@ -4116,7 +4713,7 @@ render_dashboard() {
     fi
     # 客户端 / 落地服务
     case ${CV[$c.C_SVC]} in
-      wg)
+      wg|wgtcp)
         local cls_s=""
         for cl in $(client_list "$c"); do
           client_load "$c" "$cl"
@@ -4129,7 +4726,10 @@ render_dashboard() {
             esac
           else cls_s+="${DIM}○ $cl${RST}  "; fi
         done
-        echo "     客户端：$cls_s" ;;
+        echo "     客户端：$cls_s"
+        if [ "${CV[$c.C_SVC]}" = wgtcp ] && [ -n "${S[$exit.pt.wgp1]}" ]; then
+          echo "     落地 WG-TCP 伪装：$([ "${S[$exit.pt.wgp1]}" = up ] && echo "${GRN}运行中${RST}" || echo "${RED}未运行${RST}")"
+        fi ;;
       ss)
         [ -n "${S[$exit.svc.ss]}" ] && echo "     落地 SS2022：$([ "${S[$exit.svc.ss]}" = up ] && echo "${GRN}运行中${RST}" || echo "${RED}未运行${RST}")" ;;
       snell)
@@ -4214,7 +4814,7 @@ bbr_guess_rtt() { # bbr_guess_rtt 节点 -> 估算该节点典型链路 RTT (ms)
       [ "${ns[j]}" = "$n" ] && b=${ns[j+1]}
       [ "${ns[j+1]}" = "$n" ] && b=${ns[j]}
       [ -n "$b" ] || continue
-      if [ "${hs[j]}" = wg ]; then tgt=$(bb_ip "$b")
+      if [ "${hs[j]}" = wg ] || [ "${hs[j]}" = wg-tcp ]; then tgt=$(bb_ip "$b")
       elif [ "${hs[j]}" = direct-lan ] && [ -n "${NV[$b.N_LAN]}" ]; then tgt=${NV[$b.N_LAN]}
       else tgt=${NV[$b.N_PUB]}; fi
       [ -n "$tgt" ] || continue
@@ -4916,13 +5516,14 @@ ${BLD}${BLU}━━━ 新手向导：3 步完成多机中转组网 ━━━${RS
   ${BLD}概念${RST}
    • ${BLD}入口机${RST}：Surge 直接连接的机器，需要公网 IP（如国内 VPS、带国内入口的 CM 机）
    • ${BLD}中转机${RST}：中间经过的机器（如 IX 机），${BLD}可以没有公网入口${RST}——它会用 WireGuard 主动连出去
-   • ${BLD}落地机${RST}：流量最终出口（海外 VPS），提供 WireGuard / Shadowsocks 2022 / Snell（v4/v5/v6）服务
+   • ${BLD}落地机${RST}：流量最终出口（海外 VPS），提供 WireGuard / WG-TCP (FakeTCP) / Shadowsocks 2022 / Snell（v4/v5/v6）服务
 
   ${BLD}每一跳可以选${RST}
-   ${GRN}══WG══►${RST} WireGuard 隧道：加密、抗 NAT，可连无公网入口的机器
+   ${MAG}══WG·TCP══►${RST} WG-TCP 伪装隧道（FakeTCP）：把 WireGuard UDP 伪装成 TCP，穿透 UDP 封锁与运营商 QoS 限速
+   ${GRN}══WG══►${RST} WireGuard 隧道（原生 UDP）：加密、抗 NAT，可连无公网入口的机器
    ${CYN}──直转──►${RST} iptables 直转：零开销，适合 IX/专线内网
 
-  ${DIM}例：Surge → 国内入口 ══WG══► IX 机 ──直转──► 日本落地 ⇒ 互联网${RST}
+  ${DIM}例：Surge → 国内入口 ══WG·TCP══► 海外落地（Snell / SS2022 / WG）⇒ 互联网${RST}
 EOF
   echo
   title "第 1 步：添加机器"
@@ -5070,6 +5671,7 @@ node_status_pretty() {
       NOW) now=$a ;;
       IF) echo "接口 $a: $b" ;;
       SVC) echo "服务 $a: $b" ;;
+      PT) echo "WG-TCP伪装 $a ($c): $b" ;;
       PEER) echo "  $a 对端 ${b:0:10}… 握手 $(fmt_ago "$c" "$now")  ↓ $(human "$e")  ↑ $(human "$f")  $g" ;;
       FWD) echo "转发 $a  ↑ $(human "$b")  ↓ $(human "$c")" ;;
       FWDON) [ "$a" = 1 ] && echo "内核转发: 已开启" || echo "内核转发: ${RED}未开启${RST}" ;;
@@ -5167,7 +5769,12 @@ main() {
                 --b64|--base64) all_uris_b64 ;;
                 *) chain_exists "$2" || die "链路 $2 不存在"
                    [ -z "${CHAIN_ERR[$2]}" ] || die "链路 $2 无效：${CHAIN_ERR[$2]}"
-                   chain_uris "$2" ;;
+                   if [ "${CV[$2.C_SVC]}" = wgtcp ]; then
+                     local _k
+                     for _k in $(client_list "$2"); do client_wgconf "$2" "$_k"; echo; client_wgtcp_guide "$2" "$_k"; done
+                   else
+                     chain_uris "$2"
+                   fi ;;
               esac ;;
     topo)    ctl_prepare; show_topology ;;
     export)  ctl_prepare; load_all; node_exists "${2:-}" || die "用法: wgr export <节点>"
