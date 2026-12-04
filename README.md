@@ -5,9 +5,9 @@
 - 🧩 **多台机器一处管理**：在任意一台 VPS（通常是入口机）运行脚本作为「控制端」，其余机器通过 SSH **一键推送部署**；连不上 SSH 的机器也能**导出一行命令手动粘贴**。
 - 🔀 **自由组合连接通路**：按顺序输入节点 ID（如 `1 2 3`）即可生成链路，**每一跳单独选择** WireGuard 隧道或 iptables 直转。
 - 🛡️ **每台机器单独决定是否部署 WireGuard**：不支持 WireGuard 的 OpenVZ/LXC 机器可以只做 iptables 转发；**没有公网入口的 IX/NAT 机器**会自动用 WireGuard 主动连出去，照样能当中转。
-- 📱 **自动生成 Surge 配置与分享链接**：落地机可提供 **WireGuard（Surge 原生）** 和/或 **Shadowsocks 2022**，脚本直接输出 `wireguard://` 与 `ss://` 分享链接（含二维码与 Base64 订阅）、Surge 节点片段、完整 Surge 配置文件以及标准 WireGuard `.conf` 配置。
+- 📱 **自动生成 Surge 配置与分享链接**：落地机可提供 **WireGuard（Surge 原生）**、**Shadowsocks 2022** 与 **Snell（v4 / v5 / v6，v1.3）**（支持任意组合），脚本直接输出 `wireguard://`、`ss://` 与 Snell 原生导入行（含二维码与 Base64 订阅）、Surge 节点片段、完整 Surge 配置文件以及标准 WireGuard `.conf` 配置。
 - 📊 **可视化状态面板**：实时查看每台机器在线状态、负载、WireGuard 握手、每一跳延迟、每条链路的累计流量和实时速率、每个客户端的连接状态。
-- 🔌 **无需 SSH 也能集中控制（v1.1 / v1.2）**：被控端只需执行**一次**控制端给出的接入命令，之后控制端的所有修改 30 秒内自动同步，状态实时回传；脚本、配置、shadowsocks-rust 全部由控制端提供，**被控端完全不需要访问 GitHub**。
+- 🔌 **无需 SSH 也能集中控制（v1.1 / v1.2）**：被控端只需执行**一次**控制端给出的接入命令，之后控制端的所有修改 30 秒内自动同步，状态实时回传；脚本、配置、shadowsocks-rust / snell-server 全部由控制端提供，**被控端完全不需要访问 GitHub**。
 - 🌉 **专为无公网 IP 的 IX 机器深度优化（v1.2）**：即使 IX 机只能从前置机（如腾讯云 BGP）SSH 登录、且连控制端也无法直连，也支持**经前置机内网中转接入控制端**、**SSH 跳板机（ProxyJump）**、**前置机一键离线 SSH 推送**以及 **IX 内网直转 / 内网 WireGuard**。
 - 🩺 **链路实测 + 故障诊断（v1.1）**：从控制端模拟 Surge 真实走完整条链路，失败时自动定位到「哪台机器、哪个端口、哪个方向」没放行。
 - 🔁 **稳定可靠**：规则开机自动恢复；每 2 分钟健康检查，目标为域名（DDNS）时自动更新；规则被其他程序清空会自动补回；配置变更 WireGuard 尽量热更新，不中断现有连接。
@@ -26,7 +26,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-R
 
 首次运行选择 **「1) 控制端」**，脚本会进入**新手向导**，3 步完成组网：
 
-1. **添加机器**：名称、管理方式（本机 / SSH / 手动）、公网入站地址（没有就填 `0`）、是否部署 WireGuard、是否作为落地机（WireGuard / SS2022 / 两者）。
+1. **添加机器**：名称、管理方式（本机 / SSH / 被控端 / 手动）、公网入站地址（没有就填 `0`）、是否部署 WireGuard、是否作为落地机（WireGuard / SS2022 / Snell v4·v5·v6 / 任意组合）。
 2. **规划链路**：按顺序输入节点 ID，例如 `1 2 3`，并为每一跳选择 WireGuard 隧道或 iptables 直转。
 3. **一键部署**：自动 SSH 到每台机器安装依赖、写入 WireGuard 配置、iptables 规则、落地服务，最后直接打印 Surge 配置。
 
@@ -198,13 +198,13 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    S["Surge<br/>(iOS / macOS)"] -->|"WireGuard 或 SS2022<br/>连接 入口IP:30001"| A["入口机 cn<br/>iptables DNAT"]
+    S["Surge<br/>(iOS / macOS)"] -->|"WG / SS2022 / Snell<br/>连接 入口IP:30001"| A["入口机 cn<br/>iptables DNAT"]
     A ==>|"WireGuard 骨干隧道<br/>10.66.0.0/24"| B["中转机 ix<br/>(可无公网入口)<br/>iptables DNAT"]
-    B -->|"iptables 直转<br/>(IX / 专线内网)"| C["落地机 jp<br/>WireGuard / SS2022 服务"]
+    B -->|"iptables 直转<br/>(IX / 专线内网)"| C["落地机 jp<br/>WG / SS2022 / Snell 服务"]
     C --> I(("互联网"))
 ```
 
-- **客户端协议**由落地机提供：Surge 与落地机之间是端到端的 WireGuard 或 Shadowsocks 2022 加密，**中间的入口/中转机只做四层转发，看不到明文**。
+- **客户端协议**由落地机提供：Surge 与落地机之间是端到端的 WireGuard、Shadowsocks 2022 或 Snell（v4/v5/v6）加密，**中间的入口/中转机只做四层转发，看不到明文**。
 - **每一跳**三种方式按需选择：
 
   | 方式 | 适用场景 | 说明 |
@@ -252,12 +252,12 @@ Surge ─► cn ══WG══► ix ──直转──► sg ⇒ 🌐
 
 部署完成后，在「5) Surge 配置 / 客户端导出」可以按需导出：
 
-1. **分享链接（全部链路）**：一次性导出全部有效链路的 `wireguard://` 与 `ss://` 分享链接（同时保存到 `/etc/wgrelay/ctl/output/uris.txt`），可直接复制导入 Surge / Sub-Store / Shadowrocket / Loon 或订阅转换工具；
-2. **分享链接 + 二维码（指定链路）**：输出指定链路（及客户端）的 `wireguard://` 或 `ss://` 链接与终端二维码，方便手机扫码导入；
+1. **分享链接 / 节点行（全部链路）**：一次性导出全部有效链路的 `wireguard://`、`ss://` 与 Snell 原生单行配置（同时保存到 `/etc/wgrelay/ctl/output/uris.txt`），可直接复制导入 Surge / Sub-Store / Shadowrocket / Loon 或订阅转换工具；
+2. **分享链接 + 二维码（指定链路）**：输出指定链路（及客户端）的 `wireguard://`、`ss://` 或 Snell 节点行与终端二维码，方便手机扫码导入；
 3. **Surge 节点片段**（`/etc/wgrelay/ctl/output/surge-nodes.conf`）：导出全部或单条链路的 `[Proxy]` 与 `[WireGuard ...]` 段，直接粘贴到现有 Surge 配置中；
 4. **完整 Surge 配置文件**（`/etc/wgrelay/ctl/output/surge.conf`）：新建配置直接粘贴即可用；
 5. **标准 WireGuard 配置 + 二维码**（`/etc/wgrelay/ctl/output/<链路>-<客户端>.conf`）：供官方 WireGuard 客户端导入；
-6. **Base64 订阅内容**（`/etc/wgrelay/ctl/output/sub.txt`）：对全部 `wireguard://` / `ss://` 链接做 Base64 编码，方便订阅管理工具直接导入。
+6. **Base64 订阅内容**（`/etc/wgrelay/ctl/output/sub.txt`）：对全部导入行做 Base64 编码，方便 Sub-Store 等订阅管理工具直接导入。
 
 `wireguard://` 分享链接示例：
 
@@ -286,8 +286,19 @@ Shadowsocks 2022 落地生成的片段示例：
 🇯🇵 日本 SS = ss, <入口IP>, 30002, encrypt-method=2022-blake3-aes-128-gcm, password=<自动生成>, udp-relay=true
 ```
 
+Snell 落地生成的片段示例（支持 v4 / v5 / v6，v4/v5 可选 `obfs=http`，v6 支持 `mode=default|unshaped|unsafe-raw`，链路参数可开关 `reuse` 与 `tfo`）：
+
+```ini
+[Proxy]
+# Snell v5（默认推荐，自动放行 TCP+UDP 支持 QUIC Proxy）
+🇯🇵 日本 Snell = snell, <入口IP>, 30003, psk=<32位随机PSK>, version=5, reuse=true
+
+# Snell v6（Beta，仅需 TCP；需 Surge iOS 5.20+ / Mac 6.7+）
+🇭🇰 香港 Snell6 = snell, <入口IP>, 30004, psk=<32位随机PSK>, version=6, mode=default, reuse=true
+```
+
 > [!TIP]
-> 同一份 WireGuard 配置**不能在多台设备上同时使用**（会互相顶掉）。iPhone 和 Mac 请在「链路管理 → 添加客户端」各建一个，脚本会生成各自的配置。SS2022 链路多设备可共用。
+> 同一份 WireGuard 配置**不能在多台设备上同时使用**（会互相顶掉）。iPhone 和 Mac 请在「链路管理 → 添加客户端」各建一个，脚本会生成各自的配置。SS2022 与 Snell 链路多设备可共用。
 
 ---
 
@@ -345,7 +356,7 @@ wgr                 打开交互菜单
 wgr status          实时状态面板（wgr status --once 只输出一次）
 wgr deploy [节点]   同步配置到全部 / 指定节点
 wgr surge [--nodes|<链路>]  输出完整 Surge 配置 / 节点片段
-wgr uri [<链路>|--b64]      输出 wireguard:// · ss:// 分享链接（--b64 输出 Base64）
+wgr uri [<链路>|--b64]      输出 wireguard:// · ss:// · Snell 导入行（--b64 输出 Base64）
 wgr topo            拓扑总览
 wgr export <节点>   导出手动部署命令 / 被控端接入命令
 wgr test            链路实测 + 故障诊断（控制端）
@@ -368,7 +379,8 @@ wgr uninstall       卸载本机（含控制端数据）
 - **云安全组**：部署结束时脚本会按拓扑列出每台机器需要放行的入站端口，菜单 8 / `wgr ports` 可随时查看，请在云厂商控制台逐个核对放行。
 - **系统防火墙**：规则插入在 ufw/iptables 规则之前；检测到 firewalld 时会自动放行所需端口、信任 WireGuard 接口并开启转发。
 - **内核转发**：每次应用规则和每 2 分钟健康检查都会确保 `ip_forward=1`，避免被云镜像自带的 `ip_forward=0` 在重启后覆盖。
-- **跨境公网**：如果某一跳跨境走的是普通公网，裸 UDP 的 WireGuard 可能被 QoS，此时推荐落地使用 **Shadowsocks 2022**。
+- **跨境公网**：如果某一跳跨境走的是普通公网，裸 UDP 的 WireGuard 可能被 QoS，此时推荐落地使用 **Snell** 或 **Shadowsocks 2022**。
+- **Snell 依赖与版本**：官方 `snell-server` 依赖 `glibc`（Debian/Ubuntu/CentOS/Rocky/Alma/Fedora/Arch 均自带）；v5 会自动在转发与安全组清单中放行 `TCP+UDP`（支持 QUIC Proxy），v4 / v6 仅需放行 `TCP`；v6 官方暂不提供 `armv7l` 构建。
 - **安全**：所有私钥由控制端生成并保存在 `/etc/wgrelay/ctl`（权限 600），请妥善保管；「工具箱 → 备份」可导出用于迁移控制端。
 
 ## 文件位置
@@ -382,6 +394,7 @@ wgr uninstall       卸载本机（含控制端数据）
 | `/etc/wireguard/wgc0.conf` | 落地机客户端 WireGuard |
 | `wgrelay.service` / `wgrelay-check.timer` | iptables 规则开机恢复 / 每 2 分钟健康检查 |
 | `wgr-ss.service` | Shadowsocks 2022 落地（shadowsocks-rust） |
+| `wgr-snell.service` | Snell 落地（`/usr/local/bin/snell-server-v4\|v5\|v6` + `/etc/wgrelay/snell.conf`） |
 | `wgrelay-server.service` | 控制端接入服务（被控端拉取配置、上报状态） |
 | `wgrelay-agent.timer` / `/etc/wgrelay/agent.env` | 被控端：每 30 秒同步一次 / 接入信息 |
 
@@ -390,6 +403,7 @@ iptables 规则全部位于独立的自定义链 `WGR_PRE / WGR_POST / WGR_FWD /
 ## 致谢
 
 - [WireGuard](https://www.wireguard.com/)
+- [Snell (Surge)](https://kb.nssurge.com/surge-knowledge-base/release-notes/snell)
 - [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust)
 - 思路参考了 [arloor/iptablesUtils](https://github.com/arloor/iptablesUtils) 等经典 iptables 转发脚本
 

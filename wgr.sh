@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.2.3"
+VERSION="1.3.0"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/
@@ -19,6 +19,9 @@ BIN=/usr/local/bin/wgr
 BB_NET=10.66.0                        # 机器间 WireGuard 骨干网 10.66.0.0/24
 CL_NET=10.77                          # 客户端网段 10.77.<落地ID>.0/24
 SS_FALLBACK_VER=v1.25.0
+SNELL_V4_VER=v4.1.1
+SNELL_V5_VER=v5.0.1
+SNELL_V6_VER=v6.0.0
 MARK="# managed-by: wgrelay"
 AGENT_ENV=$BASE/agent.env             # 被控端（无需 SSH）接入信息
 SRV_PORT_DEFAULT=37820                # 控制端接入服务默认端口（TCP）
@@ -384,6 +387,124 @@ EOF
   return 0
 }
 
+snell_arch() {
+  case $(uname -m) in
+    x86_64|amd64) echo linux-amd64 ;;
+    aarch64|arm64) echo linux-aarch64 ;;
+    i?86) echo linux-i386 ;;
+    armv7l|armv7) echo linux-armv7l ;;
+    *) return 1 ;;
+  esac
+}
+snell_full_ver() { # snell_full_ver 4|5|6 -> v4.1.1 | v5.0.1 | v6.0.0
+  case ${1:-5} in
+    4) echo "$SNELL_V4_VER" ;;
+    6) echo "$SNELL_V6_VER" ;;
+    *) echo "$SNELL_V5_VER" ;;
+  esac
+}
+snell_zip_ok() {
+  [ -s "$1" ] \
+    && [ "$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')" = 504b0304 ] \
+    && [ "$(wc -c < "$1" 2>/dev/null || echo 0)" -gt 50000 ]
+}
+snell_unzip() { # snell_unzip zip文件 目标目录
+  if has unzip; then
+    unzip -oq "$1" -d "$2" 2>/dev/null
+  elif has python3; then
+    python3 -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$1" "$2" 2>/dev/null
+  else
+    need_cmds unzip:unzip && unzip -oq "$1" -d "$2" 2>/dev/null
+  fi
+}
+snell_urls() { # snell_urls 完整版本 架构
+  local fver=$1 arch=$2
+  [ -n "${WGR_SNELL_MIRROR:-}" ] && echo "${WGR_SNELL_MIRROR%/}/snell-server-${fver}-${arch}.zip"
+  echo "https://dl.nssurge.com/snell/snell-server-${fver}-${arch}.zip"
+}
+snell_install_bin() { # snell_install_bin 4|5|6
+  local ver=${1:-5} bin="/usr/local/bin/snell-server-v${1:-5}"
+  [ -x "$bin" ] && return 0
+  need_cmds curl:curl || return 1
+  local arch fver tmp u got=0
+  arch=$(snell_arch) || { err "Snell 不支持的架构: $(uname -m)"; return 1; }
+  if [ "$ver" = 6 ] && [ "$arch" = linux-armv7l ]; then
+    err "Snell v6 官方不提供 armv7l 构建，请在控制端将该节点 Snell 版本改为 v5 或 v4"
+    return 1
+  fi
+  fver=$(snell_full_ver "$ver")
+  tmp=$(mktemp -d)
+  # 1) 优先从控制端缓存下载（被控端模式，无需直连外网）
+  if [ -f "$AGENT_ENV" ]; then
+    u=$( . "$AGENT_ENV"; echo "${AG_URL:-}" )
+    if [ -n "$u" ] && curl -fsS --connect-timeout 8 --max-time 300 "$u/f/snell-v${ver}-${arch}.zip" -o "$tmp/snell.zip" 2>/dev/null \
+       && snell_zip_ok "$tmp/snell.zip"; then
+      got=1; info "已从控制端获取 snell-server $fver"
+    fi
+  fi
+  # 2) 官方 Surge 下载源（支持 WGR_SNELL_MIRROR 自定义镜像）
+  if [ $got = 0 ]; then
+    pkg_pick_proxy
+    info "下载 snell-server $fver ($arch)"
+    for u in $(snell_urls "$fver" "$arch"); do
+      if curl -fsSL --connect-timeout 10 --max-time 300 -o "$tmp/snell.zip" "$u" 2>/dev/null && snell_zip_ok "$tmp/snell.zip"; then
+        got=1; break
+      fi
+    done
+  fi
+  if [ $got = 1 ] && snell_unzip "$tmp/snell.zip" "$tmp" && [ -f "$tmp/snell-server" ]; then
+    install -m 755 "$tmp/snell-server" "$bin"; rm -rf "$tmp"
+    ok "snell-server $fver 安装完成（$bin）"
+  else
+    rm -rf "$tmp"
+    err "snell-server $fver 下载或解压失败。解决办法任选其一："
+    err "  ① 把该节点改为「被控端接入」模式，由控制端缓存分发；"
+    err "  ② 手动下载 snell-server-${fver}-${arch}.zip 解压放到 $bin 并 chmod +x；"
+    err "  ③ export WGR_SNELL_MIRROR=<镜像前缀> 后重试。"
+    return 1
+  fi
+}
+
+snell_sync() {
+  local unit=/etc/systemd/system/wgr-snell.service
+  if [ -f "$NODE_DIR/snell.conf" ]; then
+    local ver=${SNELL_VER:-5} bin="/usr/local/bin/snell-server-v${SNELL_VER:-5}"
+    snell_install_bin "$ver" || return 1
+    sysctl -qw net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || true
+    cat > "$unit.new" <<EOF
+$MARK
+[Unit]
+Description=WireGuard-Relay Snell v$ver exit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$bin -c $BASE/snell.conf
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    local changed=0
+    cmp -s "$unit.new" "$unit" || { mv -f "$unit.new" "$unit"; systemctl daemon-reload; changed=1; }
+    rm -f "$unit.new"
+    cmp -s "$NODE_DIR/snell.conf" "$BASE/snell.conf" || { install -m 600 "$NODE_DIR/snell.conf" "$BASE/snell.conf"; changed=1; }
+    systemctl enable wgr-snell >/dev/null 2>&1
+    if [ $changed = 1 ] || ! systemctl is-active -q wgr-snell; then
+      systemctl restart wgr-snell; sleep 1
+    fi
+    if systemctl is-active -q wgr-snell; then ok "Snell v$ver 落地服务运行中"
+    else err "Snell v$ver 服务启动失败（官方二进制依赖 glibc）："; journalctl -u wgr-snell -n 15 --no-pager 2>/dev/null; return 1; fi
+  elif [ -f "$unit" ]; then
+    systemctl disable --now wgr-snell >/dev/null 2>&1
+    rm -f "$unit" "$BASE/snell.conf"; systemctl daemon-reload
+    info "已移除 Snell 落地服务"
+  fi
+  return 0
+}
+
 units_install() {
   local d=/etc/systemd/system changed=0 f
   f=$(mktemp)
@@ -463,7 +584,7 @@ rules_flush() {
 }
 
 load_node_env() {
-  NODE_NAME=; NODE_ID=; BB_IP=; WG_PORT=; EXIT_WG_PORT=; CL_SUBNET=; SS_PORT=
+  NODE_NAME=; NODE_ID=; BB_IP=; WG_PORT=; EXIT_WG_PORT=; CL_SUBNET=; SS_PORT=; SNELL_PORT=; SNELL_VER=
   [ -f "$NODE_DIR/node.env" ] && . "$NODE_DIR/node.env"
 }
 
@@ -534,6 +655,10 @@ rules_apply() {
   if [ -n "$SS_PORT" ]; then
     ipt -A WGR_IN -p tcp --dport "$SS_PORT" -m comment --comment "wgr-in:exit-ss" -j ACCEPT
     ipt -A WGR_IN -p udp --dport "$SS_PORT" -m comment --comment "wgr-in:exit-ss" -j ACCEPT
+  fi
+  if [ -n "$SNELL_PORT" ]; then
+    ipt -A WGR_IN -p tcp --dport "$SNELL_PORT" -m comment --comment "wgr-in:exit-snell" -j ACCEPT
+    [ "${SNELL_VER:-5}" = 5 ] && ipt -A WGR_IN -p udp --dport "$SNELL_PORT" -m comment --comment "wgr-in:exit-snell" -j ACCEPT
   fi
   # 落地: WireGuard 客户端出网 NAT
   if [ -n "$CL_SUBNET" ]; then
@@ -633,6 +758,7 @@ apply_local() {
   wg_sync_iface wgr0 || rc=1
   wg_sync_iface wgc0 || rc=1
   ss_sync || rc=1
+  snell_sync || rc=1
   units_install
   firewall_open
   rules_apply || rc=1
@@ -648,7 +774,7 @@ uninstall_local() { # uninstall_local [all]
   if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
     firewall-cmd -q --permanent --delete-policy=wgr-fwd 2>/dev/null && firewall-cmd -q --reload 2>/dev/null
   fi
-  systemctl disable --now wgrelay.service wgrelay-check.timer wgr-ss.service wgrelay-agent.timer >/dev/null 2>&1
+  systemctl disable --now wgrelay.service wgrelay-check.timer wgr-ss.service wgr-snell.service wgrelay-agent.timer >/dev/null 2>&1
   local ifc
   for ifc in wgr0 wgc0; do
     if [ -f "/etc/wireguard/$ifc.conf" ] && grep -q "$MARK" "/etc/wireguard/$ifc.conf"; then
@@ -657,14 +783,15 @@ uninstall_local() { # uninstall_local [all]
     fi
   done
   rm -f /etc/systemd/system/wgrelay.service /etc/systemd/system/wgrelay-check.service \
-        /etc/systemd/system/wgrelay-check.timer /etc/systemd/system/wgr-ss.service /etc/sysctl.d/98-wgrelay.conf \
+        /etc/systemd/system/wgrelay-check.timer /etc/systemd/system/wgr-ss.service \
+        /etc/systemd/system/wgr-snell.service /etc/sysctl.d/98-wgrelay.conf \
         /etc/sysctl.d/99-zz-wgrelay.conf /etc/systemd/system/wgrelay-agent.service /etc/systemd/system/wgrelay-agent.timer
   systemctl daemon-reload 2>/dev/null
-  rm -rf "$NODE_DIR" "$BASE/run" "$BASE/ss.json" "$AGENT_ENV"
+  rm -rf "$NODE_DIR" "$BASE/run" "$BASE/ss.json" "$BASE/snell.conf" "$AGENT_ENV"
   if [ "${1:-}" = all ]; then
     systemctl disable --now wgrelay-server.service >/dev/null 2>&1
     rm -f /etc/systemd/system/wgrelay-server.service; systemctl daemon-reload 2>/dev/null
-    rm -rf "$BASE" /usr/local/bin/ssserver "$BIN"
+    rm -rf "$BASE" /usr/local/bin/ssserver /usr/local/bin/snell-server /usr/local/bin/snell-server-v4 /usr/local/bin/snell-server-v5 /usr/local/bin/snell-server-v6 "$BIN"
     ok "已彻底卸载 WireGuard-Relay（含控制端数据与脚本）"
   else
     ok "已卸载本机节点配置（WireGuard/转发规则/落地服务）"
@@ -865,6 +992,9 @@ check_local() {
   if [ -f "$NODE_DIR/ss.json" ]; then
     systemctl is-active -q wgr-ss; _ck $? "Shadowsocks 2022 服务运行中" "journalctl -u wgr-ss -n 20"
   fi
+  if [ -f "$NODE_DIR/snell.conf" ]; then
+    systemctl is-active -q wgr-snell; _ck $? "Snell v${SNELL_VER:-5} 服务运行中" "journalctl -u wgr-snell -n 20"
+  fi
   if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then warn "firewalld 运行中（已自动放行端口；若仍不通可尝试 systemctl disable --now firewalld）"; fi
   if [ -f "$AGENT_ENV" ]; then
     local AG_URL=; . "$AGENT_ENV"
@@ -900,6 +1030,9 @@ status_local() {
   if [ -f "$NODE_DIR/ss.json" ]; then
     if systemctl is-active -q wgr-ss 2>/dev/null; then echo "SVC ss up"; else echo "SVC ss down"; fi
   fi
+  if [ -f "$NODE_DIR/snell.conf" ]; then
+    if systemctl is-active -q wgr-snell 2>/dev/null; then echo "SVC snell up"; else echo "SVC snell down"; fi
+  fi
   if ipt -n -L WGR_FWD >/dev/null 2>&1; then
     echo "RULES ok"
     { [ -f "$BASE/run/acc" ] && cat "$BASE/run/acc"; fwd_counters; } | sum_counters | sed 's/^/FWD /'
@@ -925,7 +1058,7 @@ diag_local() {
   echo; echo "${BLD}# 流量计数 (filter WGR_FWD)${RST}"; ipt -nvxL WGR_FWD 2>/dev/null || echo "(无)"
   echo; echo "${BLD}# 服务状态${RST}"
   local u
-  for u in wgrelay.service wgrelay-check.timer wg-quick@wgr0 wg-quick@wgc0 wgr-ss; do
+  for u in wgrelay.service wgrelay-check.timer wg-quick@wgr0 wg-quick@wgc0 wgr-ss wgr-snell; do
     printf '  %-22s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null)"
   done
   echo; echo "${BLD}# 内核转发${RST} ip_forward=$(sysctl -n net.ipv4.ip_forward 2>/dev/null)  拥塞控制=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
@@ -947,8 +1080,8 @@ self_install() {
 # ============================================================
 #  控制端：拓扑数据模型
 # ============================================================
-NODE_KEYS="N_NAME N_ID N_MODE N_SSH_HOST N_SSH_PORT N_SSH_USER N_PUB N_WG N_WG_PORT N_WG_PRIV N_WG_PUB N_MTU N_EXIT_WG N_EXIT_WG_PORT N_EXIT_WG_PRIV N_EXIT_WG_PUB N_EXIT_SS N_SS_PORT N_SS_METHOD N_SS_KEY N_PROBE_PRIV N_PROBE_PUB N_AGENT_KEY N_LAN N_RELAY_VIA N_RELAY_HOST N_RELAY_PORT N_SSH_JUMP"
-CHAIN_KEYS="C_NAME C_LABEL C_NODES C_HOPS C_PORT C_SVC C_ENTRY_ADDR C_MTU C_DNS"
+NODE_KEYS="N_NAME N_ID N_MODE N_SSH_HOST N_SSH_PORT N_SSH_USER N_PUB N_WG N_WG_PORT N_WG_PRIV N_WG_PUB N_MTU N_EXIT_WG N_EXIT_WG_PORT N_EXIT_WG_PRIV N_EXIT_WG_PUB N_EXIT_SS N_SS_PORT N_SS_METHOD N_SS_KEY N_EXIT_SNELL N_SNELL_PORT N_SNELL_VER N_SNELL_PSK N_SNELL_OBFS N_SNELL_OBFS_HOST N_SNELL_MODE N_PROBE_PRIV N_PROBE_PUB N_AGENT_KEY N_LAN N_RELAY_VIA N_RELAY_HOST N_RELAY_PORT N_SSH_JUMP"
+CHAIN_KEYS="C_NAME C_LABEL C_NODES C_HOPS C_PORT C_SVC C_ENTRY_ADDR C_MTU C_DNS C_SNELL_REUSE C_SNELL_TFO"
 CLIENT_KEYS="K_NAME K_IP K_PRIV K_PUB K_PSK"
 
 declare -A NV CV CHAIN_ERR
@@ -1058,8 +1191,10 @@ chain_check() { # 输出错误信息；为空表示有效
   [ ${#hs[@]} -eq $k ] || { echo "跳数配置错误"; return; }
   [ -n "${CV[$c.C_ENTRY_ADDR]}${NV[${ns[0]}.N_PUB]}" ] || { echo "入口 ${ns[0]} 没有公网入口地址"; return; }
   case ${CV[$c.C_SVC]} in
-    wg) [ "${NV[${ns[k]}.N_EXIT_WG]}" = 1 ] || { echo "落地 ${ns[k]} 未开启 WireGuard 落地服务"; return; } ;;
-    ss) [ "${NV[${ns[k]}.N_EXIT_SS]}" = 1 ] || { echo "落地 ${ns[k]} 未开启 SS2022 落地服务"; return; } ;;
+    wg)    [ "${NV[${ns[k]}.N_EXIT_WG]}" = 1 ]    || { echo "落地 ${ns[k]} 未开启 WireGuard 落地服务"; return; } ;;
+    ss)    [ "${NV[${ns[k]}.N_EXIT_SS]}" = 1 ]    || { echo "落地 ${ns[k]} 未开启 SS2022 落地服务"; return; } ;;
+    snell) [ "${NV[${ns[k]}.N_EXIT_SNELL]}" = 1 ] || { echo "落地 ${ns[k]} 未开启 Snell 落地服务"; return; } ;;
+    *)     echo "未知的落地服务类型：${CV[$c.C_SVC]}"; return ;;
   esac
   for ((j = 0; j < k; j++)); do
     hop_ok "${ns[j]}" "${ns[j+1]}" "${hs[j]}" || { echo "${ns[j]} → ${ns[j+1]} 无法使用 $(hop_label "${hs[j]}")"; return; }
@@ -1067,8 +1202,52 @@ chain_check() { # 输出错误信息；为空表示有效
 }
 
 hop_label() { case $1 in wg) echo "WireGuard 隧道" ;; direct-lan) echo "iptables 内网/IX 直转" ;; *) echo "iptables 直转" ;; esac; }
-svc_label() { [ "$1" = wg ] && echo "WireGuard" || echo "SS2022"; }
-svc_port()  { [ "$2" = wg ] && echo "${NV[$1.N_EXIT_WG_PORT]}" || echo "${NV[$1.N_SS_PORT]}"; }
+svc_label() { # svc_label wg|ss|snell [落地节点]
+  case $1 in
+    wg) echo "WireGuard" ;;
+    ss) echo "SS2022" ;;
+    snell)
+      if [ -n "${2:-}" ] && [ -n "${NV[$2.N_SNELL_VER]}" ]; then
+        echo "Snell v${NV[$2.N_SNELL_VER]}"
+      else
+        echo "Snell"
+      fi ;;
+    *) echo "$1" ;;
+  esac
+}
+svc_port() { # svc_port 节点 wg|ss|snell
+  case $2 in
+    wg)    echo "${NV[$1.N_EXIT_WG_PORT]}" ;;
+    ss)    echo "${NV[$1.N_SS_PORT]}" ;;
+    snell) echo "${NV[$1.N_SNELL_PORT]}" ;;
+  esac
+}
+chain_proto() { # chain_proto 链路 -> udp | tcp | both（iptables 转发协议）
+  local c=$1 exit
+  case ${CV[$c.C_SVC]} in
+    wg) echo udp ;;
+    ss) echo both ;;
+    snell)
+      exit=$(last_of "${CV[$c.C_NODES]}")
+      # Snell v5 支持 QUIC Proxy（需同端口 UDP），v4/v6 为 UDP-over-TCP（仅需 TCP）
+      if [ "${NV[$exit.N_SNELL_VER]:-5}" = 5 ]; then echo both; else echo tcp; fi ;;
+    *) echo both ;;
+  esac
+}
+chain_fw_proto() { # chain_fw_proto 链路 -> UDP | TCP | TCP+UDP
+  case $(chain_proto "$1") in
+    udp) echo UDP ;;
+    tcp) echo TCP ;;
+    *)   echo TCP+UDP ;;
+  esac
+}
+gen_snell_psk() { # 生成 32 位随机字母数字 PSK（符合 Snell v4/v5/v6 官方要求）
+  local s=""
+  while [ ${#s} -lt 32 ]; do
+    s+=$(head -c 64 /dev/urandom | base64 | LC_ALL=C tr -dc 'A-Za-z0-9')
+  done
+  printf '%s' "${s:0:32}"
+}
 
 link_psk() { # 骨干链路预共享密钥（双方一致）
   local a=$1 b=$2 f
@@ -1085,6 +1264,7 @@ used_ports() { # 所有已占用端口（全局）
     [ "${NV[$n.N_WG]}" = 1 ] && echo "${NV[$n.N_WG_PORT]}"
     [ "${NV[$n.N_EXIT_WG]}" = 1 ] && echo "${NV[$n.N_EXIT_WG_PORT]}"
     [ "${NV[$n.N_EXIT_SS]}" = 1 ] && echo "${NV[$n.N_SS_PORT]}"
+    [ "${NV[$n.N_EXIT_SNELL]}" = 1 ] && echo "${NV[$n.N_SNELL_PORT]}"
     [ -n "${NV[$n.N_RELAY_PORT]}" ] && echo "${NV[$n.N_RELAY_PORT]}"
   done
   for c in "${CHAINS[@]}"; do echo "${CV[$c.C_PORT]}"; done
@@ -1137,6 +1317,10 @@ compile_node() { # compile_node 节点 输出目录
     [ ${#peers[@]} -gt 0 ] && echo "WG_PORT='${NV[$X.N_WG_PORT]}'"
     [ "${NV[$X.N_EXIT_WG]}" = 1 ] && { echo "EXIT_WG_PORT='${NV[$X.N_EXIT_WG_PORT]}'"; echo "CL_SUBNET='$CL_NET.$id.0/24'"; }
     [ "${NV[$X.N_EXIT_SS]}" = 1 ] && echo "SS_PORT='${NV[$X.N_SS_PORT]}'"
+    if [ "${NV[$X.N_EXIT_SNELL]}" = 1 ]; then
+      echo "SNELL_PORT='${NV[$X.N_SNELL_PORT]}'"
+      echo "SNELL_VER='${NV[$X.N_SNELL_VER]:-5}'"
+    fi
   } > "$out/node.env"
 
   # 骨干 WireGuard（wgr0）
@@ -1180,7 +1364,7 @@ compile_node() { # compile_node 节点 输出目录
         *)          th=${NV[$b.N_PUB]} ;;
       esac
       if [ $((j + 1)) -eq $k ]; then tp=$(svc_port "$b" "${CV[$c.C_SVC]}"); else tp=${CV[$c.C_PORT]}; fi
-      [ "${CV[$c.C_SVC]}" = wg ] && proto=udp || proto=both
+      proto=$(chain_proto "$c")
       echo "$proto ${CV[$c.C_PORT]} $th $tp chain:$c" >> "$out/forwards"
     done
   done
@@ -1238,6 +1422,23 @@ compile_node() { # compile_node 节点 输出目录
     "timeout": 300
 }
 EOF
+  fi
+
+  # 落地：Snell（v4 / v5 / v6）
+  if [ "${NV[$X.N_EXIT_SNELL]}" = 1 ]; then
+    local sv=${NV[$X.N_SNELL_VER]:-5}
+    {
+      echo "[snell-server]"
+      echo "listen = 0.0.0.0:${NV[$X.N_SNELL_PORT]}"
+      echo "psk = ${NV[$X.N_SNELL_PSK]}"
+      if [ "$sv" = 6 ]; then
+        echo "mode = ${NV[$X.N_SNELL_MODE]:-default}"
+        echo "dns-ip-preference = default"
+      else
+        echo "ipv6 = false"
+        [ "${NV[$X.N_SNELL_OBFS]:-off}" = http ] && echo "obfs = http"
+      fi
+    } > "$out/snell.conf"
   fi
   fw_ports "$X" > "$out/ports"
   [ -s "$out/ports" ] || rm -f "$out/ports"
@@ -1629,6 +1830,21 @@ ss_prefetch() { # 为被控端缓存 shadowsocks-rust（被控端无需访问 Gi
   done
 }
 
+snell_prefetch() { # snell_prefetch 4|5|6 —— 为被控端缓存 snell-server（被控端无需访问外网）
+  local v=${1:-5} fver a f u
+  fver=$(snell_full_ver "$v")
+  for a in linux-amd64 linux-aarch64; do
+    f="$CTL/serve/f/snell-v${v}-${a}.zip"; [ -s "$f" ] && continue
+    info "控制端缓存 snell-server $fver ($a) 供被控端下载..."
+    for u in $(snell_urls "$fver" "$a"); do
+      if curl -fsSL --connect-timeout 10 --max-time 300 "$u" -o "$f.tmp" 2>/dev/null && snell_zip_ok "$f.tmp"; then
+        mv -f "$f.tmp" "$f"; break
+      fi
+    done
+    rm -f "$f.tmp"
+  done
+}
+
 agent_revoke() { # 删除某节点在控制端接入服务中残留的加密配置包与状态
   local key=${NV[$1.N_AGENT_KEY]:-} id
   [ -n "$key" ] || return 0
@@ -1668,6 +1884,7 @@ agent_publish() { # agent_publish 节点 [uninstall] —— 加密发布配置�
   rm -rf "$tmp"
   if [ "${2:-}" = uninstall ]; then mkdir -p "$CTL/serve/u"; touch "$CTL/serve/u/$id"; return 0; fi
   [ "${NV[$n.N_EXIT_SS]}" = 1 ] && ss_prefetch
+  [ "${NV[$n.N_EXIT_SNELL]}" = 1 ] && snell_prefetch "${NV[$n.N_SNELL_VER]:-5}"
   PUB_HASH=$h; mkdir -p "$CTL/state"; echo "$h" > "$CTL/state/$n.hash"
 }
 
@@ -1851,7 +2068,7 @@ fw_ports() { # fw_ports 节点 -> 每行: 协议 端口 说明
     [ -n "${CHAIN_ERR[$c]}" ] && continue
     read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
     k=$(( ${#ns[@]} - 1 )); lbl=$(proxy_name "$c")
-    [ "${CV[$c.C_SVC]}" = wg ] && proto=UDP || proto=TCP+UDP
+    proto=$(chain_fw_proto "$c")
     for ((j = 0; j <= k; j++)); do
       [ "${ns[j]}" = "$X" ] || continue
       if [ $j -eq 0 ] && [ $k -gt 0 ]; then echo "$proto ${CV[$c.C_PORT]} 链路「$lbl」入口（Surge 连入）"
@@ -1932,7 +2149,7 @@ chain_test() { # chain_test 链路 -> 0 通过
   local c=$1 ns hs k entry exit svc h p ip via ln b r before after t0 t1
   read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
   k=$(( ${#ns[@]} - 1 )); entry=${ns[0]}; exit=${ns[k]}; svc=${CV[$c.C_SVC]}
-  printf '\n%s  %s[%s]%s\n     %s\n' "${BLD}▶ $(proxy_name "$c")${RST}" "$MAG" "$(svc_label "$svc")" "$RST" "$(chain_path_plain "$c")"
+  printf '\n%s  %s[%s]%s\n     %s\n' "${BLD}▶ $(proxy_name "$c")${RST}" "$MAG" "$(svc_label "$svc" "$exit")" "$RST" "$(chain_path_plain "$c")"
   if [ -n "${CHAIN_ERR[$c]}" ]; then err "链路配置无效：${CHAIN_ERR[$c]}"; return 1; fi
   ln=$(local_node)
   h=$(chain_host "$c"); p=$(chain_port "$c"); via="模拟 Surge 连接 $h:$p"
@@ -1959,7 +2176,7 @@ chain_test() { # chain_test 链路 -> 0 通过
   else
     t0=$(date +%s%N)
     if timeout 6 bash -c "exec 3<>/dev/tcp/$ip/$p" 2>/dev/null; then
-      t1=$(date +%s%N); ok "TCP 经整条链路连接到落地 SS2022 成功，耗时 ${BLD}$(( (t1 - t0) / 1000000 ))ms${RST}"; return 0
+      t1=$(date +%s%N); ok "TCP 经整条链路连接到落地 $(svc_label "$svc" "$exit") 成功，耗时 ${BLD}$(( (t1 - t0) / 1000000 ))ms${RST}"; return 0
     fi
     err "TCP 连接失败（超时或被拒绝）"
   fi
@@ -2005,11 +2222,11 @@ chain_diagnose() { # chain_diagnose 链路 入口计数(前) 入口计数(后)
         hints+=("$a ⇄ $b 的 WireGuard 隧道没有握手：请确认 $(IFS='/'; echo "${lst[*]}")；两端都需已部署最新配置")
       fi
     elif [ "${hs[j]}" = direct-lan ]; then
-      [ "${CV[$c.C_SVC]}" = wg ] && proto=UDP || proto=TCP+UDP
+      proto=$(chain_fw_proto "$c")
       [ $((j + 1)) -eq $k ] && port=$(svc_port "$b" "${CV[$c.C_SVC]}") || port=${CV[$c.C_PORT]}
       hints+=("$a → $b 为内网/IX 直转：请确认 $a 能访问 $b 的内网/IX 地址 ${NV[$b.N_LAN]}:$port（$proto）")
     else
-      [ "${CV[$c.C_SVC]}" = wg ] && proto=UDP || proto=TCP+UDP
+      proto=$(chain_fw_proto "$c")
       [ $((j + 1)) -eq $k ] && port=$(svc_port "$b" "${CV[$c.C_SVC]}") || port=${CV[$c.C_PORT]}
       hints+=("$a → $b 为 iptables 直转：请确认 $b（${NV[$b.N_PUB]}）的云防火墙放行 $proto $port")
     fi
@@ -2017,17 +2234,18 @@ chain_diagnose() { # chain_diagnose 链路 入口计数(前) 入口计数(后)
   if [ -n "${S[$exit.ok]}" ]; then
     [ "${CV[$c.C_SVC]}" = wg ] && [ "${S[$exit.if.wgc0]}" != up ] && hints+=("落地 $exit 的 WireGuard 落地接口 wgc0 未运行：在 $exit 上执行 wgr check")
     [ "${CV[$c.C_SVC]}" = ss ] && [ "${S[$exit.svc.ss]}" != up ] && hints+=("落地 $exit 的 Shadowsocks 服务未运行：在 $exit 上执行 journalctl -u wgr-ss -n 30")
+    [ "${CV[$c.C_SVC]}" = snell ] && [ "${S[$exit.svc.snell]}" != up ] && hints+=("落地 $exit 的 Snell 服务未运行：在 $exit 上执行 journalctl -u wgr-snell -n 30")
   fi
   if [ $k -gt 0 ] && [ -n "$before" ] && [ -n "$after" ]; then
     local bu bd au ad; read -r bu bd <<<"$before"; read -r au ad <<<"$after"
-    [ "${CV[$c.C_SVC]}" = wg ] && proto=UDP || proto=TCP
+    proto=$(chain_fw_proto "$c")
     if [ "$au" = "$bu" ]; then
       hints=("${BLD}入口 $entry 完全没有收到测试流量${RST}：请在 $entry 的云防火墙放行 $proto ${CV[$c.C_PORT]}（逐位核对端口号）" "${hints[@]}")
     elif [ "$ad" = "$bd" ]; then
       hints=("入口 $entry 已收到并转发流量，但没有任何回包：问题在 $entry 之后的链路" "${hints[@]}")
     fi
   elif [ $k -gt 0 ] && [ ${#hints[@]} -eq 0 ]; then
-    hints+=("各节点状态正常但仍不通，最常见原因是入口 $entry 的云防火墙未放行链路端口 ${CV[$c.C_PORT]}（协议 $([ "${CV[$c.C_SVC]}" = wg ] && echo UDP || echo TCP+UDP)），请逐位核对")
+    hints+=("各节点状态正常但仍不通，最常见原因是入口 $entry 的云防火墙未放行链路端口 ${CV[$c.C_PORT]}（协议 $(chain_fw_proto "$c")），请逐位核对")
   fi
   [ ${#hints[@]} -eq 0 ] && hints+=("未发现明显问题，请在链路上各节点执行 wgr check 自检")
   echo "  ${BLD}${YLW}可能的原因 / 解决办法：${RST}"
@@ -2058,7 +2276,7 @@ show_offline_help() {
 
   ${BLD}② 其他机器（推荐）：被控端接入${RST}
      节点管理 → 添加节点 → 选择「无需 SSH，在该机执行一条接入命令」。
-     生成的命令${BLD}只访问控制端${RST}，脚本、配置、shadowsocks-rust 全部由控制端提供，
+     生成的命令${BLD}只访问控制端${RST}，脚本、配置、shadowsocks-rust / snell-server 全部由控制端提供，
      完全不需要 GitHub，也不需要 SSH。之后控制端的修改会自动同步。
 
   ${BLD}③ 完全手动节点${RST}
@@ -2112,14 +2330,36 @@ proxy_name() { # proxy_name 链路 [客户端]
   echo "$l"
 }
 
+snell_surge_line() { # snell_surge_line 链路 -> Surge / Sub-Store 原生单行 Snell 配置
+  local c=$1 exit ver line obfs mode reuse tfo
+  exit=$(last_of "${CV[$c.C_NODES]}")
+  ver=${NV[$exit.N_SNELL_VER]:-5}
+  line="$(proxy_name "$c") = snell, $(chain_host "$c"), $(chain_port "$c"), psk=${NV[$exit.N_SNELL_PSK]}, version=${ver}"
+  if [ "$ver" = 6 ]; then
+    mode=${NV[$exit.N_SNELL_MODE]:-default}
+    line+=", mode=${mode}"
+  else
+    obfs=${NV[$exit.N_SNELL_OBFS]:-off}
+    if [ "$obfs" = http ]; then
+      line+=", obfs=http"
+      [ -n "${NV[$exit.N_SNELL_OBFS_HOST]}" ] && line+=", obfs-host=${NV[$exit.N_SNELL_OBFS_HOST]}"
+    fi
+  fi
+  reuse=${CV[$c.C_SNELL_REUSE]:-true}
+  [ "$reuse" = true ] && line+=", reuse=true"
+  tfo=${CV[$c.C_SNELL_TFO]:-false}
+  [ "$tfo" = true ] && line+=", tfo=true"
+  printf '%s\n' "$line"
+}
+
 surge_proxies() { # [Proxy] 行
   local c=$1 exit k
   exit=$(last_of "${CV[$c.C_NODES]}")
-  if [ "${CV[$c.C_SVC]}" = wg ]; then
-    for k in $(client_list "$c"); do echo "$(proxy_name "$c" "$k") = wireguard, section-name = wgr-$c-$k"; done
-  else
-    echo "$(proxy_name "$c") = ss, $(chain_host "$c"), $(chain_port "$c"), encrypt-method=${NV[$exit.N_SS_METHOD]}, password=${NV[$exit.N_SS_KEY]}, udp-relay=true"
-  fi
+  case ${CV[$c.C_SVC]} in
+    wg)    for k in $(client_list "$c"); do echo "$(proxy_name "$c" "$k") = wireguard, section-name = wgr-$c-$k"; done ;;
+    ss)    echo "$(proxy_name "$c") = ss, $(chain_host "$c"), $(chain_port "$c"), encrypt-method=${NV[$exit.N_SS_METHOD]}, password=${NV[$exit.N_SS_KEY]}, udp-relay=true" ;;
+    snell) snell_surge_line "$c" ;;
+  esac
 }
 surge_sections() { # [WireGuard xxx] 段
   local c=$1 exit k psk
@@ -2240,13 +2480,13 @@ ss_uri() { # ss_uri 链路 -> ss:// 分享链接（SIP022）
     "${NV[$exit.N_SS_METHOD]}" "$(uri_enc "${NV[$exit.N_SS_KEY]}")" \
     "$(chain_host "$c")" "$(chain_port "$c")" "$(uri_enc "$(proxy_name "$c")")"
 }
-chain_uris() { # chain_uris 链路 -> 输出该链路全部客户端的分享链接（wireguard:// 或 ss://）
+chain_uris() { # chain_uris 链路 -> 输出该链路全部客户端的分享链接 / 节点行（wireguard:// · ss:// · Snell 行）
   local c=$1 k
-  if [ "${CV[$c.C_SVC]}" = wg ]; then
-    for k in $(client_list "$c"); do wg_uri "$c" "$k"; done
-  else
-    ss_uri "$c"
-  fi
+  case ${CV[$c.C_SVC]} in
+    wg)    for k in $(client_list "$c"); do wg_uri "$c" "$k"; done ;;
+    ss)    ss_uri "$c" ;;
+    snell) snell_surge_line "$c" ;;
+  esac
 }
 all_uris() { # 输出全部有效链路的分享链接（每行一条）
   local c
@@ -2312,7 +2552,9 @@ print_nodes() {
     [ "${NV[$n.N_WG]}" = 1 ] && wg="${GRN}✓${RST} :${NV[$n.N_WG_PORT]}" || wg="${DIM}✗ 不部署${RST}"
     ex=""
     [ "${NV[$n.N_EXIT_WG]}" = 1 ] && ex+="WG:${NV[$n.N_EXIT_WG_PORT]} "
-    [ "${NV[$n.N_EXIT_SS]}" = 1 ] && ex+="SS:${NV[$n.N_SS_PORT]}"
+    [ "${NV[$n.N_EXIT_SS]}" = 1 ] && ex+="SS:${NV[$n.N_SS_PORT]} "
+    [ "${NV[$n.N_EXIT_SNELL]}" = 1 ] && ex+="Snell${NV[$n.N_SNELL_VER]:-5}:${NV[$n.N_SNELL_PORT]}"
+    ex=${ex% }
     printf '  %s%s%s%s%s%s\n' "$(pad "${NV[$n.N_ID]}" 4)" "$(pad "$n" 12)" "$(pad "$ml" 13)" \
       "$(pad "$pub" 24)" "$(pad "$wg" 13)" "${ex:-${DIM}-${RST}}"
   done
@@ -2336,9 +2578,10 @@ chain_path_plain() { # 链路示意图（静态）
 
 print_chains() {
   if [ ${#CHAINS[@]} -eq 0 ]; then echo "  ${DIM}（暂无链路）${RST}"; return; fi
-  local c i=1
+  local c i=1 exit
   for c in "${CHAINS[@]}"; do
-    printf '  %s %s  %s[%s]%s  客户端连接 %s\n' "${BLD}$i)${RST}" "${BLD}$(proxy_name "$c")${RST}" "$MAG" "$(svc_label "${CV[$c.C_SVC]}")" "$RST" "$(chain_host "$c"):$(chain_port "$c")"
+    exit=$(last_of "${CV[$c.C_NODES]}")
+    printf '  %s %s  %s[%s]%s  客户端连接 %s\n' "${BLD}$i)${RST}" "${BLD}$(proxy_name "$c")${RST}" "$MAG" "$(svc_label "${CV[$c.C_SVC]}" "$exit")" "$RST" "$(chain_host "$c"):$(chain_port "$c")"
     printf '     %s\n' "$(chain_path_plain "$c")"
     [ -n "${CHAIN_ERR[$c]}" ] && printf '     %s\n' "${RED}⚠ 无效：${CHAIN_ERR[$c]}${RST}"
     i=$((i + 1))
@@ -2404,26 +2647,40 @@ ask_pub() { # ask_pub 默认值 -> N_PUB
   done
 }
 
-ask_exit() { # 设置 N_EXIT_*
+ask_exit() { # 设置 N_EXIT_*（支持 WireGuard / SS2022 / Snell 任意组合）
   echo "  是否作为${BLD}落地机${RST}（流量最终从这台机器出去）？"
   echo "   1) 否，仅做入口/中转"
   echo "   2) WireGuard 落地（Surge 原生 WireGuard，UDP）"
-  echo "   3) Shadowsocks 2022 落地（TCP+UDP，跨境公网更稳）"
-  echo "   4) 两者都提供"
-  local m d=1
-  [ "${N_EXIT_WG:-0}" = 1 ] && d=2; [ "${N_EXIT_SS:-0}" = 1 ] && d=3
-  [ "${N_EXIT_WG:-0}" = 1 ] && [ "${N_EXIT_SS:-0}" = 1 ] && d=4
+  echo "   3) Shadowsocks 2022 落地（TCP+UDP，多客户端通用）"
+  echo "   4) Snell 落地（Surge 专属高性能协议，支持 v4 / v5 / v6）"
+  echo "   5) 自定义组合（可同时开启 WG / SS2022 / Snell 中的多个）"
+  local m d=1 cnt=$(( ${N_EXIT_WG:-0} + ${N_EXIT_SS:-0} + ${N_EXIT_SNELL:-0} ))
+  if [ "$cnt" -gt 1 ]; then d=5
+  elif [ "${N_EXIT_WG:-0}" = 1 ]; then d=2
+  elif [ "${N_EXIT_SS:-0}" = 1 ]; then d=3
+  elif [ "${N_EXIT_SNELL:-0}" = 1 ]; then d=4
+  fi
   ask m "请选择" "$d"
-  local wgp=""; [ "${N_WG:-0}" = 1 ] && wgp=${N_WG_PORT}
-  case $m in 2|4) N_EXIT_WG=1 ;; *) N_EXIT_WG=0 ;; esac
-  case $m in 3|4) N_EXIT_SS=1 ;; *) N_EXIT_SS=0 ;; esac
+  case $m in
+    2) N_EXIT_WG=1; N_EXIT_SS=0; N_EXIT_SNELL=0 ;;
+    3) N_EXIT_WG=0; N_EXIT_SS=1; N_EXIT_SNELL=0 ;;
+    4) N_EXIT_WG=0; N_EXIT_SS=0; N_EXIT_SNELL=1 ;;
+    5) if yesno "  开启 WireGuard 落地？"        "$([ "${N_EXIT_WG:-0}" = 1 ] && echo y || echo n)"; then N_EXIT_WG=1; else N_EXIT_WG=0; fi
+       if yesno "  开启 Shadowsocks 2022 落地？" "$([ "${N_EXIT_SS:-0}" = 1 ] && echo y || echo n)"; then N_EXIT_SS=1; else N_EXIT_SS=0; fi
+       if yesno "  开启 Snell 落地？"            "$([ "${N_EXIT_SNELL:-0}" = 1 ] && echo y || echo n)"; then N_EXIT_SNELL=1; else N_EXIT_SNELL=0; fi ;;
+    *) N_EXIT_WG=0; N_EXIT_SS=0; N_EXIT_SNELL=0 ;;
+  esac
+  local excl=("${N_SSH_PORT:-22}")
+  [ "${N_WG:-0}" = 1 ] && [ -n "${N_WG_PORT:-}" ] && excl+=("$N_WG_PORT")
   if [ "$N_EXIT_WG" = 1 ]; then
-    ask_port N_EXIT_WG_PORT "WireGuard 落地监听 UDP 端口" "${N_EXIT_WG_PORT:-51821}" "${N_SSH_PORT:-22}" $wgp
+    ask_port N_EXIT_WG_PORT "WireGuard 落地监听 UDP 端口" "${N_EXIT_WG_PORT:-51821}" "${excl[@]}"
+    excl+=("$N_EXIT_WG_PORT")
     if [ -z "$N_EXIT_WG_PRIV" ]; then N_EXIT_WG_PRIV=$(wg genkey); N_EXIT_WG_PUB=$(printf '%s' "$N_EXIT_WG_PRIV" | wg pubkey); fi
     if [ -z "$N_PROBE_PRIV" ]; then N_PROBE_PRIV=$(wg genkey); N_PROBE_PUB=$(printf '%s' "$N_PROBE_PRIV" | wg pubkey); fi
   fi
   if [ "$N_EXIT_SS" = 1 ]; then
-    ask_port N_SS_PORT "Shadowsocks 2022 监听端口" "${N_SS_PORT:-$(rand_port)}" "${N_SSH_PORT:-22}" $wgp ${N_EXIT_WG_PORT:+$N_EXIT_WG_PORT}
+    ask_port N_SS_PORT "Shadowsocks 2022 监听端口" "${N_SS_PORT:-$(rand_port)}" "${excl[@]}"
+    excl+=("$N_SS_PORT")
     if [ -z "$N_SS_KEY" ]; then
       echo "   加密方式: 1) 2022-blake3-aes-128-gcm（推荐）  2) 2022-blake3-aes-256-gcm  3) 2022-blake3-chacha20-poly1305"
       ask m "请选择" 1
@@ -2432,6 +2689,43 @@ ask_exit() { # 设置 N_EXIT_*
         3) N_SS_METHOD=2022-blake3-chacha20-poly1305; N_SS_KEY=$(head -c 32 /dev/urandom | base64) ;;
         *) N_SS_METHOD=2022-blake3-aes-128-gcm; N_SS_KEY=$(head -c 16 /dev/urandom | base64) ;;
       esac
+    fi
+  fi
+  if [ "$N_EXIT_SNELL" = 1 ]; then
+    ask_port N_SNELL_PORT "Snell 监听端口" "${N_SNELL_PORT:-$(rand_port)}" "${excl[@]}"
+    echo "   Snell 版本:"
+    echo "     1) v5（推荐，支持 QUIC Proxy 与动态分片，向下兼容 v4 客户端）"
+    echo "     2) v6（最新 Beta，PSK 派生流量多样性，需 Surge iOS 5.20+ / Mac 6.7+，不支持 armv7l）"
+    echo "     3) v4（经典稳定版，仅 TCP，兼容老版本客户端）"
+    local vd=1; [ "${N_SNELL_VER:-5}" = 6 ] && vd=2; [ "${N_SNELL_VER:-5}" = 4 ] && vd=3
+    ask m "请选择 Snell 版本" "$vd"
+    case $m in
+      2) N_SNELL_VER=6 ;;
+      3) N_SNELL_VER=4 ;;
+      *) N_SNELL_VER=5 ;;
+    esac
+    [ -z "$N_SNELL_PSK" ] && N_SNELL_PSK=$(gen_snell_psk)
+    if [ "$N_SNELL_VER" = 6 ]; then
+      N_SNELL_OBFS=off; N_SNELL_OBFS_HOST=""
+      echo "   Snell v6 传输模式（服务端与客户端必须一致）:"
+      echo "     1) default（推荐，AES 加密 + PSK 派生流量整形）"
+      echo "     2) unshaped（仅 AES 加密，吞吐高约 10%，无流量整形）"
+      echo "     3) unsafe-raw（明文无加密，仅限内网或已有外层加密隧道时使用）"
+      local md=1; [ "${N_SNELL_MODE:-default}" = unshaped ] && md=2; [ "${N_SNELL_MODE:-default}" = unsafe-raw ] && md=3
+      ask m "请选择传输模式" "$md"
+      case $m in
+        2) N_SNELL_MODE=unshaped ;;
+        3) N_SNELL_MODE=unsafe-raw ;;
+        *) N_SNELL_MODE=default ;;
+      esac
+    else
+      N_SNELL_MODE=""
+      if yesno "   开启 Snell HTTP 混淆（obfs=http）？（一般中转无需开启）" "$([ "${N_SNELL_OBFS:-off}" = http ] && echo y || echo n)"; then
+        N_SNELL_OBFS=http
+        ask N_SNELL_OBFS_HOST "   HTTP 混淆域名（obfs-host）" "${N_SNELL_OBFS_HOST:-bing.com}"
+      else
+        N_SNELL_OBFS=off; N_SNELL_OBFS_HOST=""
+      fi
     fi
   fi
 }
@@ -2690,13 +2984,22 @@ chain_add() {
   local k=$(( ${#ns[@]} - 1 )) entry=${ns[0]} exit=${ns[$(( ${#ns[@]} - 1 ))]}
   [ -n "${NV[$entry.N_PUB]}" ] || { err "入口 $entry 没有公网入口，Surge 无法连接它。请换一个有公网 IP 的入口"; return 1; }
   # 落地服务
-  local svc=""
-  if [ "${NV[$exit.N_EXIT_WG]}" = 1 ] && [ "${NV[$exit.N_EXIT_SS]}" = 1 ]; then
-    echo "  落地 $exit 同时提供两种服务：1) WireGuard  2) Shadowsocks 2022"
-    local m; ask m "该链路使用" 1; [ "$m" = 2 ] && svc=ss || svc=wg
-  elif [ "${NV[$exit.N_EXIT_WG]}" = 1 ]; then svc=wg
-  elif [ "${NV[$exit.N_EXIT_SS]}" = 1 ]; then svc=ss
-  else err "最后一个节点 $exit 未开启落地服务。请先在「节点管理 → 编辑节点 → 落地服务」开启"; return 1; fi
+  local svc="" svcs=() slabs=()
+  [ "${NV[$exit.N_EXIT_WG]}" = 1 ]    && { svcs+=(wg);    slabs+=("WireGuard（Surge 原生 UDP）"); }
+  [ "${NV[$exit.N_EXIT_SS]}" = 1 ]    && { svcs+=(ss);    slabs+=("Shadowsocks 2022（TCP+UDP）"); }
+  [ "${NV[$exit.N_EXIT_SNELL]}" = 1 ] && { svcs+=(snell); slabs+=("Snell v${NV[$exit.N_SNELL_VER]:-5}（Surge 高性能协议）"); }
+  if [ ${#svcs[@]} -eq 0 ]; then
+    err "最后一个节点 $exit 未开启落地服务。请先在「节点管理 → 编辑节点 → 落地服务」开启"; return 1
+  elif [ ${#svcs[@]} -eq 1 ]; then
+    svc=${svcs[0]}
+  else
+    echo "  落地 $exit 提供多种服务："
+    local si sm
+    for ((si = 0; si < ${#svcs[@]}; si++)); do echo "   $((si + 1))) ${slabs[si]}"; done
+    ask sm "该链路使用" 1
+    if ! [[ $sm =~ ^[0-9]+$ ]] || [ "$sm" -lt 1 ] || [ "$sm" -gt ${#svcs[@]} ]; then sm=1; fi
+    svc=${svcs[$((sm - 1))]}
+  fi
   # 每一跳的传输方式（支持 WireGuard / 公网直转 / 内网IX直转）
   local hs=() j a b opts=() labs=() m
   for ((j = 0; j < k; j++)); do
@@ -2732,17 +3035,19 @@ chain_add() {
   if [ $k -gt 0 ]; then
     local pexcl=()
     for n in "${ns[@]}"; do pexcl+=("${NV[$n.N_SSH_PORT]:-22}"); [ "${NV[$n.N_WG]}" = 1 ] && pexcl+=("${NV[$n.N_WG_PORT]}")
-      [ "${NV[$n.N_EXIT_WG]}" = 1 ] && pexcl+=("${NV[$n.N_EXIT_WG_PORT]}"); [ "${NV[$n.N_EXIT_SS]}" = 1 ] && pexcl+=("${NV[$n.N_SS_PORT]}"); done
+      [ "${NV[$n.N_EXIT_WG]}" = 1 ] && pexcl+=("${NV[$n.N_EXIT_WG_PORT]}"); [ "${NV[$n.N_EXIT_SS]}" = 1 ] && pexcl+=("${NV[$n.N_SS_PORT]}")
+      [ "${NV[$n.N_EXIT_SNELL]}" = 1 ] && pexcl+=("${NV[$n.N_SNELL_PORT]}"); done
     local dp; dp=$(free_port 30001)
     ask_port C_PORT "入口监听端口（Surge 连接 $entry 的端口，中转机也使用此端口）" "$dp" "${pexcl[@]}"
   fi
   ask C_LABEL "在 Surge 中显示的节点名（可中文/emoji）" "$name"
   C_LABEL=${C_LABEL//\'/}
   if [ "$svc" = wg ]; then C_DNS="1.1.1.1, 8.8.8.8"; C_MTU=1280; fi
+  if [ "$svc" = snell ]; then C_SNELL_REUSE=true; C_SNELL_TFO=false; fi
   # 预览
   CV[$C_NAME.C_NODES]=$C_NODES; CV[$C_NAME.C_HOPS]=$C_HOPS; CV[$C_NAME.C_SVC]=$C_SVC; CV[$C_NAME.C_PORT]=$C_PORT; CV[$C_NAME.C_LABEL]=$C_LABEL
   echo; echo "  预览：$(chain_path_plain "$C_NAME")"
-  echo "  落地服务：$(svc_label "$svc")   Surge 连接地址：${NV[$entry.N_PUB]}:$(chain_port "$C_NAME")"
+  echo "  落地服务：$(svc_label "$svc" "$exit")   Surge 连接地址：${NV[$entry.N_PUB]}:$(chain_port "$C_NAME")"
   yesno "确认创建？" y || return 1
   chain_save
   local newc=$C_NAME
@@ -2776,12 +3081,19 @@ chain_edit() {
   echo "   1) Surge 显示名称（当前 ${C_LABEL:-$C_NAME}）"
   echo "   2) 客户端连接地址（当前 $(chain_host "$PICKED")，可改为域名）"
   [ "$C_SVC" = wg ] && echo "   3) 客户端 DNS（当前 $C_DNS）     4) 客户端 MTU（当前 $C_MTU）"
+  [ "$C_SVC" = snell ] && echo "   3) 连接复用 reuse（当前 ${C_SNELL_REUSE:-true}）   4) TCP Fast Open tfo（当前 ${C_SNELL_TFO:-false}）"
   local m a; ask m "修改哪一项" 1
   case $m in
     1) ask C_LABEL "显示名称" "${C_LABEL:-$C_NAME}"; C_LABEL=${C_LABEL//\'/} ;;
     2) ask a "连接地址（留空恢复为入口公网地址）" "$C_ENTRY_ADDR"; C_ENTRY_ADDR=$a ;;
-    3) ask C_DNS "DNS" "$C_DNS" ;;
-    4) ask a "MTU" "$C_MTU"; [[ $a =~ ^[0-9]+$ ]] && C_MTU=$a ;;
+    3) if [ "$C_SVC" = wg ]; then ask C_DNS "DNS" "$C_DNS"
+       elif [ "$C_SVC" = snell ]; then
+         if yesno "开启连接复用 reuse？（推荐开启，提升性能）" "$([ "${C_SNELL_REUSE:-true}" = true ] && echo y || echo n)"; then C_SNELL_REUSE=true; else C_SNELL_REUSE=false; fi
+       else return; fi ;;
+    4) if [ "$C_SVC" = wg ]; then ask a "MTU" "$C_MTU"; [[ $a =~ ^[0-9]+$ ]] && C_MTU=$a
+       elif [ "$C_SVC" = snell ]; then
+         if yesno "开启 TCP Fast Open（tfo）？（部分国内线路可能丢弃 TFO 包）" "$([ "${C_SNELL_TFO:-false}" = true ] && echo y || echo n)"; then C_SNELL_TFO=true; else C_SNELL_TFO=false; fi
+       else return; fi ;;
     *) return ;;
   esac
   chain_save; load_all; write_outputs
@@ -2792,7 +3104,7 @@ chain_client_add() {
   load_all; title "为链路添加 WireGuard 客户端"
   echo "  ${DIM}同一份 WireGuard 配置不能在多台设备同时使用，iPhone、Mac 请各建一个客户端。${RST}"
   chain_pick "选择链路" || return
-  [ "${CV[$PICKED.C_SVC]}" = wg ] || { warn "SS2022 链路无需单独客户端，多设备可共用同一配置"; return; }
+  [ "${CV[$PICKED.C_SVC]}" = wg ] || { warn "$(svc_label "${CV[$PICKED.C_SVC]}") 链路无需单独客户端，多设备可共用同一配置"; return; }
   echo "  现有客户端：$(client_list "$PICKED" | tr '\n' ' ')"
   local k; ask k "新客户端名称（如 iphone、mac）"
   valid_name "$k" || { err "名称无效"; return; }
@@ -2803,6 +3115,7 @@ chain_client_add() {
 chain_client_del() {
   load_all; title "删除 WireGuard 客户端"
   chain_pick "选择链路" || return
+  [ "${CV[$PICKED.C_SVC]}" = wg ] || { warn "$(svc_label "${CV[$PICKED.C_SVC]}") 链路没有独立客户端"; return; }
   local list; list=$(client_list "$PICKED" | tr '\n' ' ')
   echo "  现有客户端：$list"
   local k; ask k "要删除的客户端名称"
@@ -2814,7 +3127,7 @@ chain_client_del() {
 menu_chains() {
   while :; do
     load_all; cls; title "链路管理"; echo; print_chains; echo
-    echo "  1) 新建链路      2) 删除链路      3) 修改名称/地址/DNS"
+    echo "  1) 新建链路      2) 删除链路      3) 修改名称/地址/参数"
     echo "  4) 添加客户端    5) 删除客户端    0) 返回"
     local m; ask m "请选择" 0
     case $m in
@@ -2840,6 +3153,7 @@ fwd_add() {
   [ "${NV[$n.N_WG]}" = 1 ] && excl+=("${NV[$n.N_WG_PORT]}")
   [ "${NV[$n.N_EXIT_WG]}" = 1 ] && excl+=("${NV[$n.N_EXIT_WG_PORT]}")
   [ "${NV[$n.N_EXIT_SS]}" = 1 ] && excl+=("${NV[$n.N_SS_PORT]}")
+  [ "${NV[$n.N_EXIT_SNELL]}" = 1 ] && excl+=("${NV[$n.N_SNELL_PORT]}")
   ask_port lp "本机监听端口" "$(free_port 40001)" "${excl[@]}"
   ask th "目标地址（IPv4 或域名）"
   [ -z "$th" ] || [[ $th == *:* ]] && { err "目标地址无效（不支持 IPv6）"; return; }
@@ -2934,11 +3248,12 @@ menu_deploy() {
   done
 }
 
-show_all_uris_view() { # 交互展示全部链路的 wireguard:// 与 ss:// 分享链接
+show_all_uris_view() { # 交互展示全部链路的 wireguard:// · ss:// · Snell 节点导入行
   write_outputs
-  local c k idx=0 skipped=()
+  local c k exit idx=0 skipped=()
   for c in "${CHAINS[@]}"; do
     if [ -n "${CHAIN_ERR[$c]}" ]; then skipped+=("$c"); continue; fi
+    exit=$(last_of "${CV[$c.C_NODES]}")
     if [ "${CV[$c.C_SVC]}" = wg ]; then
       for k in $(client_list "$c"); do
         idx=$((idx + 1))
@@ -2946,7 +3261,7 @@ show_all_uris_view() { # 交互展示全部链路的 wireguard:// 与 ss:// 分�
       done
     else
       idx=$((idx + 1))
-      printf '  %s %s  %s[SS2022]%s\n' "${DIM}$idx.${RST}" "${BLD}$(proxy_name "$c")${RST}" "$MAG" "$RST"
+      printf '  %s %s  %s[%s]%s\n' "${DIM}$idx.${RST}" "${BLD}$(proxy_name "$c")${RST}" "$MAG" "$(svc_label "${CV[$c.C_SVC]}" "$exit")" "$RST"
     fi
   done
   [ ${#skipped[@]} -gt 0 ] && warn "已跳过无效链路：${skipped[*]}"
@@ -2954,59 +3269,68 @@ show_all_uris_view() { # 交互展示全部链路的 wireguard:// 与 ss:// 分�
   echo; hr
   cat "$CTL/output/uris.txt"
   hr
-  ok "共 $idx 条分享链接，已保存到 $CTL/output/uris.txt"
-  info "可直接复制上方链接导入 Surge / Sub-Store / Shadowrocket / Loon 等（命令行：wgr uri）"
+  ok "共 $idx 条节点导入行，已保存到 $CTL/output/uris.txt"
+  info "可直接复制整块导入 Surge / Sub-Store / Shadowrocket / Loon 等（Snell 为原生单行格式；命令行：wgr uri）"
 }
 
-show_chain_uri_qr() { # 指定链路的分享链接 + 二维码
+show_chain_uri_qr() { # 指定链路的分享链接 / 节点行 + 二维码
   chain_pick "选择链路" || return
   if [ -n "${CHAIN_ERR[$PICKED]}" ]; then err "链路 $PICKED 无效：${CHAIN_ERR[$PICKED]}"; return 1; fi
-  local u
-  if [ "${CV[$PICKED.C_SVC]}" = wg ]; then
-    local ks=() k sel=()
-    while IFS= read -r k; do [ -n "$k" ] && ks+=("$k"); done < <(client_list "$PICKED")
-    if [ ${#ks[@]} -eq 0 ]; then warn "该链路还没有 WireGuard 客户端"; return 1; fi
-    if [ ${#ks[@]} -gt 1 ]; then
-      local i=1 a
-      echo; echo "  现有客户端："
-      for k in "${ks[@]}"; do printf '   %s) %s (%s)\n' "$i" "$k" "$(proxy_name "$PICKED" "$k")"; i=$((i + 1)); done
-      ask a "选择客户端（输入序号，直接回车显示全部）" "全部"
-      case $a in
-        ""|全部|all|0) sel=("${ks[@]}") ;;
-        *) if [[ $a =~ ^[0-9]+$ ]] && [ "$a" -ge 1 ] && [ "$a" -le ${#ks[@]} ]; then
-             sel=("${ks[$((a - 1))]}")
-           else
-             err "无效的序号"; return 1
-           fi ;;
-      esac
-    else
-      sel=("${ks[@]}")
-    fi
-    for k in "${sel[@]}"; do
-      u=$(wg_uri "$PICKED" "$k")
-      echo; echo "${BLD}# $(proxy_name "$PICKED" "$k")${RST} ${DIM}(WireGuard · 客户端 $k)${RST}"
+  local u exit; exit=$(last_of "${CV[$PICKED.C_NODES]}")
+  case ${CV[$PICKED.C_SVC]} in
+    wg)
+      local ks=() k sel=()
+      while IFS= read -r k; do [ -n "$k" ] && ks+=("$k"); done < <(client_list "$PICKED")
+      if [ ${#ks[@]} -eq 0 ]; then warn "该链路还没有 WireGuard 客户端"; return 1; fi
+      if [ ${#ks[@]} -gt 1 ]; then
+        local i=1 a
+        echo; echo "  现有客户端："
+        for k in "${ks[@]}"; do printf '   %s) %s (%s)\n' "$i" "$k" "$(proxy_name "$PICKED" "$k")"; i=$((i + 1)); done
+        ask a "选择客户端（输入序号，直接回车显示全部）" "全部"
+        case $a in
+          ""|全部|all|0) sel=("${ks[@]}") ;;
+          *) if [[ $a =~ ^[0-9]+$ ]] && [ "$a" -ge 1 ] && [ "$a" -le ${#ks[@]} ]; then
+               sel=("${ks[$((a - 1))]}")
+             else
+               err "无效的序号"; return 1
+             fi ;;
+        esac
+      else
+        sel=("${ks[@]}")
+      fi
+      for k in "${sel[@]}"; do
+        u=$(wg_uri "$PICKED" "$k")
+        echo; echo "${BLD}# $(proxy_name "$PICKED" "$k")${RST} ${DIM}(WireGuard · 客户端 $k)${RST}"
+        printf '%s\n' "$u"
+        echo
+        print_qr "$u"
+      done ;;
+    ss)
+      u=$(ss_uri "$PICKED")
+      echo; echo "${BLD}# $(proxy_name "$PICKED")${RST} ${DIM}(SS2022)${RST}"
       printf '%s\n' "$u"
       echo
-      print_qr "$u"
-    done
-  else
-    u=$(ss_uri "$PICKED")
-    echo; echo "${BLD}# $(proxy_name "$PICKED")${RST} ${DIM}(SS2022)${RST}"
-    printf '%s\n' "$u"
-    echo
-    print_qr "$u"
-  fi
+      print_qr "$u" ;;
+    snell)
+      u=$(snell_surge_line "$PICKED")
+      echo; echo "${BLD}# $(proxy_name "$PICKED")${RST} ${DIM}($(svc_label snell "$exit") · Surge / Sub-Store 单行格式)${RST}"
+      printf '%s\n' "$u"
+      echo
+      info "Snell 无通用 URI 协议，可直接粘贴上方整行到 Surge [Proxy] 或 Sub-Store 导入"
+      echo
+      print_qr "$u" ;;
+  esac
 }
 
 menu_surge() {
   while :; do
     load_all; cls; title "Surge 配置 / 客户端导出"; echo; print_chains; echo
-    echo "  1) 分享链接（全部链路：wireguard:// · ss://，可直接导入 / 转换）"
-    echo "  2) 分享链接 + 二维码（指定链路：wireguard:// / ss://）"
+    echo "  1) 分享链接 / 节点行（全部链路：wireguard:// · ss:// · Snell，可直接导入 / 转换）"
+    echo "  2) 分享链接 + 二维码（指定链路：wireguard:// / ss:// / Snell）"
     echo "  3) Surge 节点片段（[Proxy] + [WireGuard ...]，粘贴到现有配置）"
     echo "  4) 完整 Surge 配置文件（新建配置直接导入）"
     echo "  5) 标准 WireGuard 配置 + 二维码（.conf，官方 WireGuard 客户端用）"
-    echo "  6) Base64 订阅内容（全部链接 Base64，供 Sub-Store 等导入）"
+    echo "  6) Base64 订阅内容（全部节点行 Base64，供 Sub-Store 等导入）"
     echo "  0) 返回"
     local m; ask m "请选择" 1
     case $m in
@@ -3041,7 +3365,7 @@ menu_surge() {
          pause ;;
       5) chain_pick "选择链路" && {
            if [ -n "${CHAIN_ERR[$PICKED]}" ]; then err "链路 $PICKED 无效：${CHAIN_ERR[$PICKED]}"
-           elif [ "${CV[$PICKED.C_SVC]}" != wg ]; then warn "该链路是 SS2022，请使用选项 1/2 导出 ss:// 链接"
+           elif [ "${CV[$PICKED.C_SVC]}" != wg ]; then warn "该链路是 $(svc_label "${CV[$PICKED.C_SVC]}" "$(last_of "${CV[$PICKED.C_NODES]}")")，请使用选项 1/2/3 导出"
            else
              write_outputs
              local k conf
@@ -3156,6 +3480,7 @@ render_dashboard() {
       [ -n "${S[$n.if.wgr0]}" ] && { [ "${S[$n.if.wgr0]}" = up ] && comp+="${GRN}骨干WG✓${RST} " || comp+="${RED}骨干WG✗${RST} "; }
       [ -n "${S[$n.if.wgc0]}" ] && { [ "${S[$n.if.wgc0]}" = up ] && comp+="${GRN}落地WG✓${RST} " || comp+="${RED}落地WG✗${RST} "; }
       [ -n "${S[$n.svc.ss]}" ] && { [ "${S[$n.svc.ss]}" = up ] && comp+="${GRN}SS✓${RST} " || comp+="${RED}SS✗${RST} "; }
+      [ -n "${S[$n.svc.snell]}" ] && { [ "${S[$n.svc.snell]}" = up ] && comp+="${GRN}Snell✓${RST} " || comp+="${RED}Snell✗${RST} "; }
       [ "${S[$n.rules]}" = ok ] && comp+="${GRN}转发✓${RST} "
       [ "${S[$n.rules]}" = missing ] && comp+="${RED}转发规则丢失${RST} "
       [ "${S[$n.ver]}" != "$VERSION" ] && comp+="${YLW}(脚本 v${S[$n.ver]}，建议同步)${RST}"
@@ -3217,7 +3542,7 @@ render_dashboard() {
   for c in "${CHAINS[@]}"; do
     read -ra ns <<<"${CV[$c.C_NODES]}"; read -ra hs <<<"${CV[$c.C_HOPS]}"
     k=$(( ${#ns[@]} - 1 )); entry=${ns[0]}; exit=${ns[k]}
-    printf '  %s  %s[%s]%s  %s%s:%s%s\n' "${BLD}$(proxy_name "$c")${RST}" "$MAG" "$(svc_label "${CV[$c.C_SVC]}")" "$RST" "$DIM" "$(chain_host "$c")" "$(chain_port "$c")" "$RST"
+    printf '  %s  %s[%s]%s  %s%s:%s%s\n' "${BLD}$(proxy_name "$c")${RST}" "$MAG" "$(svc_label "${CV[$c.C_SVC]}" "$exit")" "$RST" "$DIM" "$(chain_host "$c")" "$(chain_port "$c")" "$RST"
     if [ -n "${CHAIN_ERR[$c]}" ]; then echo "     ${RED}⚠ 链路无效：${CHAIN_ERR[$c]}${RST}"; continue; fi
     local line="     ${DIM}Surge${RST} ─► ${BLD}$entry${RST}"
     for ((j = 0; j < k; j++)); do
@@ -3251,27 +3576,32 @@ render_dashboard() {
     if [ -n "$up" ]; then
       speed_of "chain:$c" "$up" "$dn"
       printf '     累计 %s  %s    实时 %s\n' "${GRN}↑ $(human "$up")${RST}" "${CYN}↓ $(human "$dn")${RST}" "$_SPEED"
+    elif [ $k -eq 0 ] && [ -n "${S[$exit.ok]}" ]; then
+      echo "     ${DIM}流量：单机直连落地（不经中转转发计数）${RST}"
     else
       echo "     ${DIM}流量：入口节点 $entry 未采集到数据${RST}"
     fi
-    # 客户端
-    if [ "${CV[$c.C_SVC]}" = wg ]; then
-      local cls_s=""
-      for cl in $(client_list "$c"); do
-        client_load "$c" "$cl"
-        if [ -n "${S[$exit.ok]}" ]; then
-          read -r hsv2 rx tx ep <<<"${S[$exit.peer.wgc0.$K_PUB]:-0 0 0 -}"
-          case $(hs_state "$hsv2" "${S[$exit.now]:-$now}") in
-            good) cls_s+="${GRN}● $cl${RST}${DIM}(握手$(fmt_ago "$hsv2" "${S[$exit.now]}"))${RST}  " ;;
-            stale) cls_s+="${YLW}● $cl${RST}${DIM}(握手$(fmt_ago "$hsv2" "${S[$exit.now]}"))${RST}  " ;;
-            *) cls_s+="${DIM}○ $cl(未连接)${RST}  " ;;
-          esac
-        else cls_s+="${DIM}○ $cl${RST}  "; fi
-      done
-      echo "     客户端：$cls_s"
-    else
-      [ -n "${S[$exit.svc.ss]}" ] && echo "     落地 SS2022：$([ "${S[$exit.svc.ss]}" = up ] && echo "${GRN}运行中${RST}" || echo "${RED}未运行${RST}")"
-    fi
+    # 客户端 / 落地服务
+    case ${CV[$c.C_SVC]} in
+      wg)
+        local cls_s=""
+        for cl in $(client_list "$c"); do
+          client_load "$c" "$cl"
+          if [ -n "${S[$exit.ok]}" ]; then
+            read -r hsv2 rx tx ep <<<"${S[$exit.peer.wgc0.$K_PUB]:-0 0 0 -}"
+            case $(hs_state "$hsv2" "${S[$exit.now]:-$now}") in
+              good) cls_s+="${GRN}● $cl${RST}${DIM}(握手$(fmt_ago "$hsv2" "${S[$exit.now]}"))${RST}  " ;;
+              stale) cls_s+="${YLW}● $cl${RST}${DIM}(握手$(fmt_ago "$hsv2" "${S[$exit.now]}"))${RST}  " ;;
+              *) cls_s+="${DIM}○ $cl(未连接)${RST}  " ;;
+            esac
+          else cls_s+="${DIM}○ $cl${RST}  "; fi
+        done
+        echo "     客户端：$cls_s" ;;
+      ss)
+        [ -n "${S[$exit.svc.ss]}" ] && echo "     落地 SS2022：$([ "${S[$exit.svc.ss]}" = up ] && echo "${GRN}运行中${RST}" || echo "${RED}未运行${RST}")" ;;
+      snell)
+        [ -n "${S[$exit.svc.snell]}" ] && echo "     落地 $(svc_label snell "$exit")：$([ "${S[$exit.svc.snell]}" = up ] && echo "${GRN}运行中${RST}" || echo "${RED}未运行${RST}")" ;;
+    esac
   done
 
   # ---- 普通转发 ----
@@ -3370,7 +3700,7 @@ ${BLD}${BLU}━━━ 新手向导：3 步完成多机中转组网 ━━━${RS
   ${BLD}概念${RST}
    • ${BLD}入口机${RST}：Surge 直接连接的机器，需要公网 IP（如国内 VPS、带国内入口的 CM 机）
    • ${BLD}中转机${RST}：中间经过的机器（如 IX 机），${BLD}可以没有公网入口${RST}——它会用 WireGuard 主动连出去
-   • ${BLD}落地机${RST}：流量最终出口（海外 VPS），提供 WireGuard 或 Shadowsocks 2022 服务
+   • ${BLD}落地机${RST}：流量最终出口（海外 VPS），提供 WireGuard / Shadowsocks 2022 / Snell（v4/v5/v6）服务
 
   ${BLD}每一跳可以选${RST}
    ${GRN}══WG══►${RST} WireGuard 隧道：加密、抗 NAT，可连无公网入口的机器
@@ -3401,7 +3731,7 @@ EOF
       rm -f "$CTL/state/dirty"; load_all; write_outputs
       echo; ok "${BLD}部署完成！${RST}"
       if [ -s "$CTL/output/uris.txt" ]; then
-        echo; echo "${BLD}分享链接（wireguard:// · ss://，可直接导入或转换）：${RST}"; hr
+        echo; echo "${BLD}分享链接 / 节点行（wireguard:// · ss:// · Snell，可直接导入或转换）：${RST}"; hr
         cat "$CTL/output/uris.txt"
         hr
         echo; echo "${BLD}Surge 配置片段（可直接粘贴到现有配置）：${RST}"; hr
@@ -3554,7 +3884,7 @@ WireGuard-Relay v$VERSION — WireGuard + iptables 多机中转组网
   status [--once]   实时状态面板
   deploy [节点]     同步配置到全部/指定节点
   surge [--nodes|<链路>] 输出完整 Surge 配置 / 节点片段
-  uri [<链路>|--b64]     输出 wireguard:// · ss:// 分享链接（--b64 输出 Base64）
+  uri [<链路>|--b64]     输出 wireguard:// · ss:// · Snell 导入行（--b64 输出 Base64）
   topo              拓扑总览
   export <节点>     导出手动部署命令 / 被控端接入命令
   test              链路实测 + 故障诊断（控制端）
