@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.6.3"
+VERSION="1.6.4"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/

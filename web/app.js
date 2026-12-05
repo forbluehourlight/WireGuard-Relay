@@ -186,7 +186,7 @@
     tls: false,
     domain: "",
     proxyMode: "",
-    version: "1.6.3",
+    version: "1.6.4",
     route: "dashboard",
     state: null,
     telemetry: null,
@@ -200,6 +200,7 @@
     topoTransform: { x: 0, y: 0, k: 1 },
     topoSelected: null,
     topoInspectorOpen: false,
+    topoShowIps: false,
     topoUserAdjusted: false,
     topoBounds: null,
     topoAbort: null,
@@ -786,16 +787,16 @@
     });
     const vp = $("#viewport");
     if (vp) vp.scrollTop = 0;
+    if (route === "topology") {
+      APP.topoUserAdjusted = false;
+      APP.topoInspectorOpen = false;
+    }
     renderCurrentView();
     const root = $("#view-root");
     if (root) {
       root.classList.remove("view-enter");
       void root.offsetWidth;
       root.classList.add("view-enter");
-    }
-    if (route === "topology") {
-      APP.topoUserAdjusted = false;
-      APP.topoInspectorOpen = false;
     }
     if (route === "exports") loadExports();
     if (route === "deploy" || route === "diagnostics" || route === "bbr") loadJobsList();
@@ -1414,6 +1415,24 @@
     if (bd) bd.classList.toggle("open", APP.topoInspectorOpen);
   }
 
+  function updateTopoIpToggleBtn() {
+    const btn = $("#topo-ip-toggle");
+    if (!btn) return;
+    const shown = !!APP.topoShowIps;
+    btn.classList.toggle("active", shown);
+    btn.setAttribute("aria-pressed", shown ? "true" : "false");
+    btn.title = shown ? "当前已显示拓扑 IP，点击重新隐藏" : "当前已隐藏拓扑 IP，点击显示全部 IP";
+    btn.innerHTML = shown
+      ? `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><span>隐藏 IP</span>`
+      : `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg><span>显示 IP</span>`;
+  }
+
+  function fmtTopoIp(val, emptyText = "", compact = false) {
+    if (!val) return emptyText;
+    if (APP.topoShowIps) return val;
+    return compact ? "••.••.••.••" : "•••.•••.•••.•••";
+  }
+
   function renderTopologyPage() {
     if (APP.topoAbort) {
       APP.topoAbort.abort();
@@ -1427,11 +1446,14 @@
         <div class="topo-stage" id="topo-stage">
           <svg id="topo-svg" class="topo-svg" xmlns="http://www.w3.org/2000/svg"></svg>
 
-          <div class="topo-controls">
-            <button class="btn btn-ghost btn-sm" id="topo-zoom-out" title="缩小">−</button>
-            <span class="topo-zoom-pct num" id="topo-zoom-pct" title="点击自适应居中">100%</span>
-            <button class="btn btn-ghost btn-sm" id="topo-zoom-in" title="放大">+</button>
-            <button class="btn btn-ghost btn-sm" id="topo-fit" title="自适应全部节点">适应</button>
+          <div class="topo-toolbar-left">
+            <div class="topo-controls">
+              <button class="btn btn-ghost btn-sm" id="topo-zoom-out" title="缩小">−</button>
+              <span class="topo-zoom-pct num" id="topo-zoom-pct" title="点击自适应居中">100%</span>
+              <button class="btn btn-ghost btn-sm" id="topo-zoom-in" title="放大">+</button>
+              <button class="btn btn-ghost btn-sm" id="topo-fit" title="自适应全部节点">适应</button>
+            </div>
+            <button type="button" class="topo-ip-toggle" id="topo-ip-toggle" aria-pressed="false"></button>
           </div>
 
           <button type="button" class="topo-insp-toggle" id="topo-inspector-toggle" title="展开对象检查器">
@@ -1487,7 +1509,7 @@
     }, { passive: false, signal });
 
     stage.addEventListener("mousedown", (e) => {
-      if (e.target.closest("[data-topo-click]") || e.target.closest(".topo-controls") || e.target.closest(".topo-insp-toggle") || e.target.closest(".topo-legend")) return;
+      if (e.target.closest("[data-topo-click]") || e.target.closest(".topo-toolbar-left") || e.target.closest(".topo-controls") || e.target.closest(".topo-insp-toggle") || e.target.closest(".topo-legend")) return;
       dragging = true;
       moved = false;
       sx = e.clientX; sy = e.clientY;
@@ -1510,7 +1532,7 @@
     // iOS / Touch 1-finger pan + 2-finger pinch-to-zoom around pinch midpoint
     const touchDist = (t1, t2) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
     stage.addEventListener("touchstart", (e) => {
-      if (e.target.closest(".topo-controls") || e.target.closest(".topo-insp-toggle") || e.target.closest(".topo-legend")) return;
+      if (e.target.closest(".topo-toolbar-left") || e.target.closest(".topo-controls") || e.target.closest(".topo-insp-toggle") || e.target.closest(".topo-legend")) return;
       if (e.touches.length === 1 && !e.target.closest("[data-topo-click]")) {
         dragging = true;
         moved = false;
@@ -1568,6 +1590,13 @@
     };
     $("#topo-fit").addEventListener("click", doFit, { signal });
     $("#topo-zoom-pct").addEventListener("click", doFit, { signal });
+    updateTopoIpToggleBtn();
+    $("#topo-ip-toggle").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      APP.topoShowIps = !APP.topoShowIps;
+      updateTopoIpToggleBtn();
+      renderTopology();
+    }, { signal });
     $("#topo-inspector-toggle").addEventListener("click", () => {
       if (!APP.topoSelected && APP.state?.nodes?.length) {
         APP.topoSelected = { kind: "node", id: APP.state.nodes[0].name };
@@ -1738,6 +1767,7 @@
     const tierOf = { __client__: -1, __internet__: nonEmptyTiers.length };
     const tierBoxes = [];
     let standbyDivider = null;
+    let activeGraphMaxY = 60;
 
     if (!vertical) {
       const maxInTier = Math.max(1, ...nonEmptyTiers.map((a) => a.length));
@@ -1745,7 +1775,6 @@
       const nodeStepY = maxInTier >= 4 ? 132 : maxInTier === 3 ? 148 : 168;
       const totalSpanX = Math.max(0, (nonEmptyTiers.length - 1) * tierStepX);
       const startX = -totalSpanX / 2;
-      let activeMaxY = 60;
 
       nonEmptyTiers.forEach((arr, ti) => {
         const tx = startX + ti * tierStepX;
@@ -1759,7 +1788,7 @@
           tMaxY = Math.max(tMaxY, ny + NH / 2);
         });
         tierBoxes[ti] = { x: tx, minY: tMinY, maxY: tMaxY };
-        activeMaxY = Math.max(activeMaxY, tMaxY);
+        activeGraphMaxY = Math.max(activeGraphMaxY, tMaxY);
       });
 
       if (nonEmptyTiers.length > 0) {
@@ -1769,30 +1798,12 @@
         pos.__client__ = { x: -240, y: 0 };
         pos.__internet__ = { x: 240, y: 0 };
       }
-
-      if (idleNodes.length > 0) {
-        const stepX = NW + 28;
-        const sbY = nonEmptyTiers.length > 0 ? activeMaxY + 132 : 0;
-        const sbStartX = -((idleNodes.length - 1) * stepX) / 2;
-        idleNodes.forEach((n, i) => {
-          pos[n.name] = { x: sbStartX + i * stepX, y: sbY };
-          tierOf[n.name] = -99;
-        });
-        if (nonEmptyTiers.length > 0) {
-          standbyDivider = {
-            y: sbY - NH / 2 - 30,
-            x1: Math.min(pos.__client__.x, sbStartX - NW / 2),
-            x2: Math.max(pos.__internet__.x, sbStartX + (idleNodes.length - 1) * stepX + NW / 2),
-          };
-        }
-      }
     } else {
       // Portrait iOS / mobile vertical top-to-bottom layout
       const tierStepY = 178;
       const nodeStepX = 188;
       const totalSpanY = Math.max(0, (nonEmptyTiers.length - 1) * tierStepY);
       const startY = -totalSpanY / 2;
-      let activeMaxY = 60;
 
       nonEmptyTiers.forEach((arr, ti) => {
         const ty = startY + ti * tierStepY;
@@ -1806,31 +1817,17 @@
           tMaxX = Math.max(tMaxX, nx + NW / 2);
         });
         tierBoxes[ti] = { y: ty, minX: tMinX, maxX: tMaxX };
-        activeMaxY = Math.max(activeMaxY, ty + NH / 2);
+        activeGraphMaxY = Math.max(activeGraphMaxY, ty + NH / 2);
       });
 
       if (nonEmptyTiers.length > 0) {
         pos.__client__ = { x: 0, y: startY - NH / 2 - 84 };
         pos.__internet__ = { x: 0, y: startY + totalSpanY + NH / 2 + 84 };
-        activeMaxY = pos.__internet__.y + ER;
+        activeGraphMaxY = Math.max(activeGraphMaxY, pos.__internet__.y + ER);
       } else {
         pos.__client__ = { x: 0, y: -120 };
         pos.__internet__ = { x: 0, y: 120 };
-        activeMaxY = 150;
-      }
-
-      if (idleNodes.length > 0) {
-        const sbY = activeMaxY + 96;
-        const sbStartX = -((idleNodes.length - 1) * nodeStepX) / 2;
-        idleNodes.forEach((n, i) => {
-          pos[n.name] = { x: sbStartX + i * nodeStepX, y: sbY };
-          tierOf[n.name] = -99;
-        });
-        standbyDivider = {
-          y: sbY - NH / 2 - 26,
-          x1: Math.min(-160, sbStartX - NW / 2),
-          x2: Math.max(160, sbStartX + (idleNodes.length - 1) * nodeStepX + NW / 2),
-        };
+        activeGraphMaxY = 150;
       }
     }
 
@@ -2009,6 +2006,7 @@
           pathD = buildRoundedBusH(x1, y1, x2, y2, laneY, turnX1, turnX2);
           evalPt = (t) => ({ x: turnX1 + 20 + (turnX2 - turnX1 - 40) * t, y: laneY });
           expandBounds(Math.min(x1, x2), laneY - 18, Math.max(x1, x2), laneY + 18);
+          activeGraphMaxY = Math.max(activeGraphMaxY, laneY + 18);
         } else if (multiOffset !== 0) {
           const mx = (x1 + x2) / 2;
           const my = (y1 + y2) / 2 + multiOffset;
@@ -2118,6 +2116,7 @@
         }
         placedPills.push({ x1: chosen.x - bw / 2 - 4, y1: chosen.y - 13, x2: chosen.x + bw / 2 + 4, y2: chosen.y + 13 });
         expandBounds(chosen.x - bw / 2, chosen.y - 13, chosen.x + bw / 2, chosen.y + 13);
+        if (!vertical) activeGraphMaxY = Math.max(activeGraphMaxY, chosen.y + 16);
 
         pillsSvg += `
           <g data-topo-click="edge" data-topo-id="${esc(ekey)}" style="cursor:pointer;" filter="url(#topo-shadow)">
@@ -2125,6 +2124,30 @@
             <text x="${chosen.x.toFixed(1)}" y="${(chosen.y + 4.2).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="620" fill="${col}" font-family="ui-monospace,monospace">${esc(lbl)}</text>
           </g>
         `;
+      }
+    }
+
+    // Place idle/standby nodes strictly below the active graph & bottom bus rails
+    if (idleNodes.length > 0) {
+      const stepX = vertical ? 188 : (NW + 28);
+      const sbY = nonEmptyTiers.length > 0 ? activeGraphMaxY + (vertical ? 92 : 100) : 0;
+      const sbStartX = -((idleNodes.length - 1) * stepX) / 2;
+      idleNodes.forEach((n, i) => {
+        const nx = sbStartX + i * stepX;
+        pos[n.name] = { x: nx, y: sbY };
+        tierOf[n.name] = -99;
+        expandBounds(nx - NW / 2, sbY - NH / 2, nx + NW / 2, sbY + NH / 2);
+      });
+      if (nonEmptyTiers.length > 0) {
+        standbyDivider = {
+          y: sbY - NH / 2 - (vertical ? 26 : 30),
+          x1: vertical
+            ? Math.min(-160, sbStartX - NW / 2)
+            : Math.min(pos.__client__.x, sbStartX - NW / 2),
+          x2: vertical
+            ? Math.max(160, sbStartX + (idleNodes.length - 1) * stepX + NW / 2)
+            : Math.max(pos.__internet__.x, sbStartX + (idleNodes.length - 1) * stepX + NW / 2),
+        };
       }
     }
 
@@ -2178,8 +2201,12 @@
       if (n.exit_wgtcp) tags.push("WG-TCP");
       const nameMax = vertical ? 11 : 13;
       const dispName = n.name.length > nameMax ? `${n.name.slice(0, nameMax - 1)}…` : n.name;
-      const subTxt = n.pub || (n.lan ? `IX ${n.lan}` : "无公网入口");
-      const metaTxt = tags.length ? tags.join(" · ") : `${MODE_LABELS[n.mode]} · ${n.bb_ip}`;
+      const subTxt = n.pub
+        ? fmtTopoIp(n.pub)
+        : (n.lan ? `IX ${fmtTopoIp(n.lan)}` : "无公网入口");
+      const metaTxt = tags.length
+        ? tags.join(" · ")
+        : `${MODE_LABELS[n.mode]} · ${fmtTopoIp(n.bb_ip, "-", true)}`;
       const subMax = vertical ? 18 : 22;
       const metaMax = vertical ? 20 : 25;
 
@@ -2240,14 +2267,14 @@
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
           <div>
             <div style="font-size:17px;font-weight:700;">${esc(n.name)} <span class="muted mono" style="font-size:12px;">#${n.id}</span></div>
-            <div class="muted" style="font-size:12px;">${MODE_LABELS[n.mode]}管理 · 骨干 ${esc(n.bb_ip)}</div>
+            <div class="muted" style="font-size:12px;">${MODE_LABELS[n.mode]}管理 · 骨干 ${esc(fmtTopoIp(n.bb_ip, "-", true))}</div>
           </div>
           <span class="pill ${nt.status === "online" ? "green" : "red"}">${nt.status === "online" ? "在线" : "离线"}</span>
         </div>
 
         <div class="kv-list">
-          <div class="kv-row"><span class="k">公网地址</span><span class="v mono">${esc(n.pub || "无公网入口")}</span></div>
-          <div class="kv-row"><span class="k">内网 / IX</span><span class="v mono">${esc(n.lan || "-")}</span></div>
+          <div class="kv-row"><span class="k">公网地址</span><span class="v mono">${esc(fmtTopoIp(n.pub, "无公网入口"))}</span></div>
+          <div class="kv-row"><span class="k">内网 / IX</span><span class="v mono">${esc(fmtTopoIp(n.lan, "-"))}</span></div>
           <div class="kv-row"><span class="k">骨干隧道</span><span class="v mono">${n.wg ? `WG :${n.wg_port}${n.wg_tcp ? ` · TCP :${n.wg_tcp_port}` : ""}` : "未开启"}</span></div>
           <div class="kv-row"><span class="k">系统负载 / 内存</span><span class="v num">${nt.status === "online" ? `${Number(nt.load || 0).toFixed(2)} · ${nt.mem}%` : "-"}</span></div>
           <div class="kv-row"><span class="k">运行时间</span><span class="v num">${fmtUptime(nt.uptime)}</span></div>

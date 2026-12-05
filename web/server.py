@@ -43,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 BB_NET = "10.66.0"
 CL_NET = "10.77"
 PHANTUN_VER = "v0.8.1"
