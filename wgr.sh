@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.6.1"
+VERSION="1.6.3"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/
@@ -130,20 +130,20 @@ need_root() { [ "$(id -u)" = 0 ] || die "请使用 root 用户运行（可先执
 #  下载：GitHub 无法访问时自动切换 控制端 / CDN / 镜像
 # ============================================================
 script_urls() {
-  local p="$REPO/main/wgr.sh"
+  local p="$REPO/main/wgr.sh" cb; cb=$(date +%s)
   if [ -f "$AGENT_ENV" ]; then ( . "$AGENT_ENV"; [ -n "${AG_URL:-}" ] && echo "$AG_URL/w" ); fi
-  [ -n "$GH_PROXY" ] && echo "${GH_PROXY}https://raw.githubusercontent.com/$p"
-  echo "$RAW_URL"
+  [ -n "$GH_PROXY" ] && echo "${GH_PROXY}https://raw.githubusercontent.com/$p?_=$cb"
+  echo "${RAW_URL}?_=$cb"
+  echo "https://ghfast.top/https://raw.githubusercontent.com/$p?_=$cb"
+  echo "https://gh-proxy.com/https://raw.githubusercontent.com/$p?_=$cb"
   echo "https://fastly.jsdelivr.net/gh/$REPO@main/wgr.sh"
   echo "https://gcore.jsdelivr.net/gh/$REPO@main/wgr.sh"
   echo "https://cdn.jsdelivr.net/gh/$REPO@main/wgr.sh"
-  echo "https://ghfast.top/https://raw.githubusercontent.com/$p"
-  echo "https://gh-proxy.com/https://raw.githubusercontent.com/$p"
 }
 fetch_script() { # fetch_script 输出文件 —— 依次尝试所有来源
   local out=$1 u
   for u in $(script_urls | awk '!x[$0]++'); do
-    if curl -fsSL --connect-timeout 8 --max-time 120 "$u" -o "$out.dl" 2>/dev/null \
+    if curl -fsSL -H "Cache-Control: no-cache" --connect-timeout 8 --max-time 120 "$u" -o "$out.dl" 2>/dev/null \
        && grep -q "WireGuard-Relay" "$out.dl" && bash -n "$out.dl" 2>/dev/null; then
       mv -f "$out.dl" "$out"; FETCHED_FROM=$u; return 0
     fi
@@ -5496,16 +5496,16 @@ web_load() {
 }
 web_enabled() { web_load; [ -n "$WEB_DOMAIN" ] && [ -n "$WEB_PORT" ] && [ -n "$WEB_PASS_HASH" ]; }
 
-web_raw_urls() { # web_raw_urls web/server.py -> 多镜像下载地址
-  local rel=$1
+web_raw_urls() { # web_raw_urls web/server.py -> 多镜像下载地址（附带时间戳防 CDN 缓存旧文件）
+  local rel=$1 cb; cb=$(date +%s)
   local p="$REPO/main/$rel"
-  [ -n "$GH_PROXY" ] && echo "${GH_PROXY}https://raw.githubusercontent.com/$p"
-  echo "https://raw.githubusercontent.com/$p"
+  [ -n "$GH_PROXY" ] && echo "${GH_PROXY}https://raw.githubusercontent.com/$p?_=$cb"
+  echo "https://raw.githubusercontent.com/$p?_=$cb"
+  echo "https://ghfast.top/https://raw.githubusercontent.com/$p?_=$cb"
+  echo "https://gh-proxy.com/https://raw.githubusercontent.com/$p?_=$cb"
   echo "https://fastly.jsdelivr.net/gh/$REPO@main/$rel"
   echo "https://gcore.jsdelivr.net/gh/$REPO@main/$rel"
   echo "https://cdn.jsdelivr.net/gh/$REPO@main/$rel"
-  echo "https://ghfast.top/https://raw.githubusercontent.com/$p"
-  echo "https://gh-proxy.com/https://raw.githubusercontent.com/$p"
 }
 
 web_fetch_files() { # 同步 web/{server.py,index.html,styles.css,app.js} 到 $WEB_DIR
@@ -5529,7 +5529,7 @@ web_fetch_files() { # 同步 web/{server.py,index.html,styles.css,app.js} 到 $W
   for f in server.py index.html styles.css app.js; do
     local ok_f=0
     for u in $(web_raw_urls "web/$f" | awk '!x[$0]++'); do
-      if curl -fsSL --connect-timeout 8 --max-time 60 "$u" -o "$tmp/$f" 2>/dev/null && [ -s "$tmp/$f" ]; then
+      if curl -fsSL -H "Cache-Control: no-cache" --connect-timeout 8 --max-time 60 "$u" -o "$tmp/$f" 2>/dev/null && [ -s "$tmp/$f" ]; then
         if [ "$f" = server.py ]; then
           python3 -m py_compile "$tmp/$f" 2>/dev/null || continue
         elif [ "$f" = index.html ]; then

@@ -43,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.6.1"
+VERSION = "1.6.3"
 BB_NET = "10.66.0"
 CL_NET = "10.77"
 PHANTUN_VER = "v0.8.1"
@@ -3068,6 +3068,13 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
                 return False
         return True
 
+    def _asset_hash(self, filename: str) -> str:
+        p = self.server.web_dir / filename
+        try:
+            return hashlib.sha256(p.read_bytes()).hexdigest()[:10]
+        except OSError:
+            return VERSION
+
     def _serve_static(self, rel_path: str) -> None:
         if rel_path in ("", "/"):
             rel_path = "index.html"
@@ -3081,11 +3088,24 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
         data = target.read_bytes()
+        is_html = target.suffix.lower() == ".html"
+        if is_html:
+            css_v = self._asset_hash("styles.css")
+            js_v = self._asset_hash("app.js")
+            html = data.decode("utf-8", errors="replace")
+            html = re.sub(r'href="/styles\.css(?:\?[^"]*)?"', f'href="/styles.css?v={css_v}"', html)
+            html = re.sub(r'src="/app\.js(?:\?[^"]*)?"', f'src="/app.js?v={js_v}"', html)
+            data = html.encode("utf-8")
         mime = MIME_MAP.get(target.suffix.lower(), "application/octet-stream")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache")
+        if is_html:
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+        else:
+            self.send_header("Cache-Control", "no-cache, must-revalidate")
+            self.send_header("ETag", f'"{hashlib.sha256(data).hexdigest()[:16]}"')
         self._send_security_headers(is_api=False)
         self.end_headers()
         self.wfile.write(data)

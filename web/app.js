@@ -186,7 +186,7 @@
     tls: false,
     domain: "",
     proxyMode: "",
-    version: "1.6.1",
+    version: "1.6.3",
     route: "dashboard",
     state: null,
     telemetry: null,
@@ -1611,7 +1611,8 @@
     const cy = (b.minY + b.maxY) / 2;
     const targetCx = stageW / 2;
     const targetCy = padTop + availH / 2;
-    APP.topoTransform = { x: targetCx - cx * k, y: targetCy - cy * k, k };
+    const fitY = contentH * k > availH ? (padTop - b.minY * k) : (targetCy - cy * k);
+    APP.topoTransform = { x: targetCx - cx * k, y: fitY, k };
     applyTopoTransform();
   }
 
@@ -1626,88 +1627,23 @@
     const stageH = Math.max(340, stage.clientHeight || 560);
     const vertical = stageW < 640;
 
-    // Assign column depth for each node based on chain positions
-    const roles = {};
-    for (const n of st.nodes) roles[n.name] = { entry: false, mid: false, exit: false };
+    // 1. Collect active graph edges & separate active vs idle/standby nodes
+    const edgeMap = new Map();
+    const activeSet = new Set();
+    const entrySet = new Set();
+    const exitSet = new Set();
+    const outAdj = new Map();
+    const inAdj = new Map();
+    const dirPairs = [];
+    const seenDir = new Set();
+
     for (const c of st.chains) {
       if (c.error || !c.nodes.length) continue;
-      roles[c.nodes[0]].entry = true;
-      roles[c.nodes[c.nodes.length - 1]].exit = true;
-      for (let i = 1; i < c.nodes.length - 1; i++) roles[c.nodes[i]].mid = true;
-    }
-
-    const rawTiers = [[], [], []]; // 0: entry, 1: mid/relay, 2: exit
-    for (const n of st.nodes) {
-      const r = roles[n.name];
-      if (r.entry && !r.exit) rawTiers[0].push(n);
-      else if (r.mid && !r.entry && !r.exit) rawTiers[1].push(n);
-      else if (r.exit) rawTiers[2].push(n);
-      else if (n.is_exit) rawTiers[2].push(n);
-      else if (n.pub) rawTiers[0].push(n);
-      else rawTiers[1].push(n);
-    }
-
-    // Collapse empty tiers so nodes sit closer and scale larger
-    const tiers = rawTiers.filter((a) => a.length > 0);
-    const NW = vertical ? 166 : 196;
-    const NH = vertical ? 86 : 92;
-    const ER = vertical ? 30 : 34;
-
-    const pos = {};
-    const tierOf = { __client__: -1, __internet__: tiers.length };
-    const tierBoxes = [];
-
-    if (!vertical) {
-      const maxInTier = Math.max(1, ...tiers.map((a) => a.length));
-      const tierStepX = tiers.length >= 3 ? 318 : 340;
-      const nodeStepY = maxInTier >= 4 ? 130 : maxInTier === 3 ? 148 : 168;
-      const totalSpanX = Math.max(0, (tiers.length - 1) * tierStepX);
-      const startX = -totalSpanX / 2;
-
-      tiers.forEach((arr, ti) => {
-        const tx = startX + ti * tierStepX;
-        const startY = -((arr.length - 1) * nodeStepY) / 2;
-        let minY = Infinity, maxY = -Infinity;
-        arr.forEach((n, i) => {
-          const ny = startY + i * nodeStepY;
-          pos[n.name] = { x: tx, y: ny };
-          tierOf[n.name] = ti;
-          minY = Math.min(minY, ny - NH / 2);
-          maxY = Math.max(maxY, ny + NH / 2);
-        });
-        tierBoxes[ti] = { x: tx, minY, maxY };
-      });
-      pos.__client__ = { x: startX - NW / 2 - 108, y: 0 };
-      pos.__internet__ = { x: startX + totalSpanX + NW / 2 + 108, y: 0 };
-    } else {
-      // Portrait iOS / mobile vertical top-to-bottom layout (full readable native card size!)
-      const tierStepY = 176;
-      const nodeStepX = 188;
-      const totalSpanY = Math.max(0, (tiers.length - 1) * tierStepY);
-      const startY = -totalSpanY / 2;
-
-      tiers.forEach((arr, ti) => {
-        const ty = startY + ti * tierStepY;
-        const startX = -((arr.length - 1) * nodeStepX) / 2;
-        let minX = Infinity, maxX = -Infinity;
-        arr.forEach((n, i) => {
-          const nx = startX + i * nodeStepX;
-          pos[n.name] = { x: nx, y: ty };
-          tierOf[n.name] = ti;
-          minX = Math.min(minX, nx - NW / 2);
-          maxX = Math.max(maxX, nx + NW / 2);
-        });
-        tierBoxes[ti] = { y: ty, minX, maxX };
-      });
-      pos.__client__ = { x: 0, y: startY - NH / 2 - 84 };
-      pos.__internet__ = { x: 0, y: startY + totalSpanY + NH / 2 + 84 };
-    }
-
-    // Deduplicate physical edges between nodes
-    const edgeMap = new Map();
-    for (const c of st.chains) {
-      if (c.error) continue;
       const ct = latest.chains?.[c.name] || {};
+      c.nodes.forEach((nn) => activeSet.add(nn));
+      entrySet.add(c.nodes[0]);
+      exitSet.add(c.nodes[c.nodes.length - 1]);
+
       const eKey = `__client__->${c.nodes[0]}`;
       if (!edgeMap.has(eKey)) edgeMap.set(eKey, { from: "__client__", to: c.nodes[0], type: "client", chains: [], rtt: -1 });
       edgeMap.get(eKey).chains.push(c);
@@ -1726,6 +1662,175 @@
         }
         edgeMap.get(key).chains.push(c);
         if (hStat && hStat.rtt_ms >= 0) edgeMap.get(key).rtt = hStat.rtt_ms;
+        const dp = `${a}|${b}`;
+        if (a !== b && !seenDir.has(dp)) {
+          seenDir.add(dp);
+          dirPairs.push([a, b]);
+          if (!outAdj.has(a)) outAdj.set(a, []);
+          if (!inAdj.has(b)) inAdj.set(b, []);
+          outAdj.get(a).push(b);
+          inAdj.get(b).push(a);
+        }
+      }
+    }
+
+    const activeNodes = st.nodes.filter((n) => activeSet.has(n.name));
+    const idleNodes = st.nodes.filter((n) => !activeSet.has(n.name));
+
+    // 2. Topological longest-path rank assignment (eliminates ugly intra-column vertical hops)
+    const rank = {};
+    for (const n of activeNodes) rank[n.name] = 0;
+    for (let iter = 0; iter < activeNodes.length; iter++) {
+      let changed = false;
+      for (const [a, b] of dirPairs) {
+        if ((rank[b] ?? 0) < (rank[a] ?? 0) + 1) {
+          rank[b] = (rank[a] ?? 0) + 1;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    let maxRank = 0;
+    for (const n of activeNodes) maxRank = Math.max(maxRank, rank[n.name] || 0);
+    // Align pure exit nodes (no outgoing hops to other VPS) neatly to the rightmost tier
+    for (const n of activeNodes) {
+      if (exitSet.has(n.name) && !(outAdj.get(n.name)?.length)) {
+        rank[n.name] = maxRank;
+      }
+    }
+
+    const tiers = [];
+    for (let r = 0; r <= maxRank; r++) tiers.push([]);
+    for (const n of activeNodes) tiers[rank[n.name] || 0].push(n);
+    const nonEmptyTiers = tiers.filter((a) => a.length > 0);
+
+    // 3. Sugiyama barycenter sweeps (6 alternating passes to minimize edge crossings)
+    const rowIdx = {};
+    const refreshRowIdx = () => {
+      nonEmptyTiers.forEach((arr) => arr.forEach((n, i) => { rowIdx[n.name] = i; }));
+    };
+    refreshRowIdx();
+    for (let sweep = 0; sweep < 6; sweep++) {
+      const forward = sweep % 2 === 0;
+      const start = forward ? 1 : nonEmptyTiers.length - 2;
+      const end = forward ? nonEmptyTiers.length : -1;
+      const step = forward ? 1 : -1;
+      for (let ti = start; ti !== end; ti += step) {
+        const arr = nonEmptyTiers[ti];
+        const scored = arr.map((n, curI) => {
+          const nbrs = forward ? (inAdj.get(n.name) || []) : (outAdj.get(n.name) || []);
+          const vals = nbrs.map((nb) => rowIdx[nb]).filter((v) => v !== undefined);
+          const avg = vals.length ? vals.reduce((s, v) => s + v, 0) / vals.length : curI;
+          return { n, score: avg + curI * 0.001 };
+        });
+        scored.sort((a, b) => a.score - b.score);
+        nonEmptyTiers[ti] = scored.map((x) => x.n);
+        refreshRowIdx();
+      }
+    }
+
+    // 4. Compute clean symmetric grid coordinates + neat standby shelf for unused nodes
+    const NW = vertical ? 166 : 196;
+    const NH = vertical ? 86 : 92;
+    const ER = vertical ? 30 : 34;
+
+    const pos = {};
+    const tierOf = { __client__: -1, __internet__: nonEmptyTiers.length };
+    const tierBoxes = [];
+    let standbyDivider = null;
+
+    if (!vertical) {
+      const maxInTier = Math.max(1, ...nonEmptyTiers.map((a) => a.length));
+      const tierStepX = nonEmptyTiers.length >= 3 ? 326 : 350;
+      const nodeStepY = maxInTier >= 4 ? 132 : maxInTier === 3 ? 148 : 168;
+      const totalSpanX = Math.max(0, (nonEmptyTiers.length - 1) * tierStepX);
+      const startX = -totalSpanX / 2;
+      let activeMaxY = 60;
+
+      nonEmptyTiers.forEach((arr, ti) => {
+        const tx = startX + ti * tierStepX;
+        const startY = -((arr.length - 1) * nodeStepY) / 2;
+        let tMinY = Infinity, tMaxY = -Infinity;
+        arr.forEach((n, i) => {
+          const ny = startY + i * nodeStepY;
+          pos[n.name] = { x: tx, y: ny };
+          tierOf[n.name] = ti;
+          tMinY = Math.min(tMinY, ny - NH / 2);
+          tMaxY = Math.max(tMaxY, ny + NH / 2);
+        });
+        tierBoxes[ti] = { x: tx, minY: tMinY, maxY: tMaxY };
+        activeMaxY = Math.max(activeMaxY, tMaxY);
+      });
+
+      if (nonEmptyTiers.length > 0) {
+        pos.__client__ = { x: startX - NW / 2 - 110, y: 0 };
+        pos.__internet__ = { x: startX + totalSpanX + NW / 2 + 110, y: 0 };
+      } else {
+        pos.__client__ = { x: -240, y: 0 };
+        pos.__internet__ = { x: 240, y: 0 };
+      }
+
+      if (idleNodes.length > 0) {
+        const stepX = NW + 28;
+        const sbY = nonEmptyTiers.length > 0 ? activeMaxY + 132 : 0;
+        const sbStartX = -((idleNodes.length - 1) * stepX) / 2;
+        idleNodes.forEach((n, i) => {
+          pos[n.name] = { x: sbStartX + i * stepX, y: sbY };
+          tierOf[n.name] = -99;
+        });
+        if (nonEmptyTiers.length > 0) {
+          standbyDivider = {
+            y: sbY - NH / 2 - 30,
+            x1: Math.min(pos.__client__.x, sbStartX - NW / 2),
+            x2: Math.max(pos.__internet__.x, sbStartX + (idleNodes.length - 1) * stepX + NW / 2),
+          };
+        }
+      }
+    } else {
+      // Portrait iOS / mobile vertical top-to-bottom layout
+      const tierStepY = 178;
+      const nodeStepX = 188;
+      const totalSpanY = Math.max(0, (nonEmptyTiers.length - 1) * tierStepY);
+      const startY = -totalSpanY / 2;
+      let activeMaxY = 60;
+
+      nonEmptyTiers.forEach((arr, ti) => {
+        const ty = startY + ti * tierStepY;
+        const startX = -((arr.length - 1) * nodeStepX) / 2;
+        let tMinX = Infinity, tMaxX = -Infinity;
+        arr.forEach((n, i) => {
+          const nx = startX + i * nodeStepX;
+          pos[n.name] = { x: nx, y: ty };
+          tierOf[n.name] = ti;
+          tMinX = Math.min(tMinX, nx - NW / 2);
+          tMaxX = Math.max(tMaxX, nx + NW / 2);
+        });
+        tierBoxes[ti] = { y: ty, minX: tMinX, maxX: tMaxX };
+        activeMaxY = Math.max(activeMaxY, ty + NH / 2);
+      });
+
+      if (nonEmptyTiers.length > 0) {
+        pos.__client__ = { x: 0, y: startY - NH / 2 - 84 };
+        pos.__internet__ = { x: 0, y: startY + totalSpanY + NH / 2 + 84 };
+        activeMaxY = pos.__internet__.y + ER;
+      } else {
+        pos.__client__ = { x: 0, y: -120 };
+        pos.__internet__ = { x: 0, y: 120 };
+        activeMaxY = 150;
+      }
+
+      if (idleNodes.length > 0) {
+        const sbY = activeMaxY + 96;
+        const sbStartX = -((idleNodes.length - 1) * nodeStepX) / 2;
+        idleNodes.forEach((n, i) => {
+          pos[n.name] = { x: sbStartX + i * nodeStepX, y: sbY };
+          tierOf[n.name] = -99;
+        });
+        standbyDivider = {
+          y: sbY - NH / 2 - 26,
+          x1: Math.min(-160, sbStartX - NW / 2),
+          x2: Math.max(160, sbStartX + (idleNodes.length - 1) * nodeStepX + NW / 2),
+        };
       }
     }
 
@@ -1754,16 +1859,18 @@
       </defs>
     `;
 
-    // Build obstacle boxes for collision-free pill placement & bounding box calculation
+    // Build obstacle boxes & content bounds
     const nodeBoxes = [];
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     const expandBounds = (x1, y1, x2, y2) => {
       minX = Math.min(minX, x1); minY = Math.min(minY, y1);
       maxX = Math.max(maxX, x2); maxY = Math.max(maxY, y2);
     };
-    for (const ep of [pos.__client__, pos.__internet__]) {
-      nodeBoxes.push({ x1: ep.x - ER - 8, y1: ep.y - ER - 8, x2: ep.x + ER + 8, y2: ep.y + ER + 8 });
-      expandBounds(ep.x - ER, ep.y - ER, ep.x + ER, ep.y + ER);
+    if (nonEmptyTiers.length > 0) {
+      for (const ep of [pos.__client__, pos.__internet__]) {
+        nodeBoxes.push({ x1: ep.x - ER - 8, y1: ep.y - ER - 8, x2: ep.x + ER + 8, y2: ep.y + ER + 8 });
+        expandBounds(ep.x - ER, ep.y - ER, ep.x + ER, ep.y + ER);
+      }
     }
     for (const n of st.nodes) {
       const p = pos[n.name];
@@ -1771,6 +1878,68 @@
       nodeBoxes.push({ x1: p.x - NW / 2 - 12, y1: p.y - NH / 2 - 12, x2: p.x + NW / 2 + 12, y2: p.y + NH / 2 + 12 });
       expandBounds(p.x - NW / 2, p.y - NH / 2, p.x + NW / 2, p.y + NH / 2);
     }
+
+    // 5. Assign sorted staggered port offsets so lines never mash at a single vertex
+    const edgeEntries = Array.from(edgeMap.entries());
+    const outPorts = new Map();
+    const inPorts = new Map();
+    for (const [ekey, e] of edgeEntries) {
+      if (!pos[e.from] || !pos[e.to]) continue;
+      if (!outPorts.has(e.from)) outPorts.set(e.from, []);
+      if (!inPorts.has(e.to)) inPorts.set(e.to, []);
+      outPorts.get(e.from).push({ ekey, e });
+      inPorts.get(e.to).push({ ekey, e });
+    }
+    const portOffsetOut = {};
+    const portOffsetIn = {};
+    for (const [nodeId, list] of outPorts.entries()) {
+      list.sort((a, b) => (vertical ? pos[a.e.to].x - pos[b.e.to].x : pos[a.e.to].y - pos[b.e.to].y));
+      const maxSpread = nodeId === "__client__" ? 12 : (vertical ? 34 : 24);
+      const step = list.length > 1 ? Math.min(15, (maxSpread * 2) / (list.length - 1)) : 0;
+      list.forEach((item, i) => { portOffsetOut[item.ekey] = (i - (list.length - 1) / 2) * step; });
+    }
+    for (const [nodeId, list] of inPorts.entries()) {
+      list.sort((a, b) => (vertical ? pos[a.e.from].x - pos[b.e.from].x : pos[a.e.from].y - pos[b.e.from].y));
+      const maxSpread = nodeId === "__internet__" ? 12 : (vertical ? 34 : 24);
+      const step = list.length > 1 ? Math.min(15, (maxSpread * 2) / (list.length - 1)) : 0;
+      list.forEach((item, i) => { portOffsetIn[item.ekey] = (i - (list.length - 1) / 2) * step; });
+    }
+
+    // Helper: clean rounded-corner bus path for skip-tier edges
+    const buildRoundedBusH = (x1, y1, x2, y2, laneY, turnX1, turnX2) => {
+      const s1 = laneY < y1 ? -1 : 1;
+      const s2 = y2 > laneY ? 1 : -1;
+      const r = Math.max(0, Math.min(18, Math.abs(laneY - y1) / 2, Math.abs(y2 - laneY) / 2, Math.abs(turnX2 - turnX1) / 4));
+      return (
+        `M ${x1.toFixed(1)} ${y1.toFixed(1)} ` +
+        `L ${(turnX1 - r).toFixed(1)} ${y1.toFixed(1)} ` +
+        `Q ${turnX1.toFixed(1)} ${y1.toFixed(1)}, ${turnX1.toFixed(1)} ${(y1 + s1 * r).toFixed(1)} ` +
+        `L ${turnX1.toFixed(1)} ${(laneY - s1 * r).toFixed(1)} ` +
+        `Q ${turnX1.toFixed(1)} ${laneY.toFixed(1)}, ${(turnX1 + r).toFixed(1)} ${laneY.toFixed(1)} ` +
+        `L ${(turnX2 - r).toFixed(1)} ${laneY.toFixed(1)} ` +
+        `Q ${turnX2.toFixed(1)} ${laneY.toFixed(1)}, ${turnX2.toFixed(1)} ${(laneY + s2 * r).toFixed(1)} ` +
+        `L ${turnX2.toFixed(1)} ${(y2 - s2 * r).toFixed(1)} ` +
+        `Q ${turnX2.toFixed(1)} ${y2.toFixed(1)}, ${(turnX2 + r).toFixed(1)} ${y2.toFixed(1)} ` +
+        `L ${x2.toFixed(1)} ${y2.toFixed(1)}`
+      );
+    };
+    const buildRoundedBusV = (x1, y1, x2, y2, laneX, turnY1, turnY2) => {
+      const s1 = laneX < x1 ? -1 : 1;
+      const s2 = x2 > laneX ? 1 : -1;
+      const r = Math.max(0, Math.min(16, Math.abs(laneX - x1) / 2, Math.abs(x2 - laneX) / 2, Math.abs(turnY2 - turnY1) / 4));
+      return (
+        `M ${x1.toFixed(1)} ${y1.toFixed(1)} ` +
+        `L ${x1.toFixed(1)} ${(turnY1 - r).toFixed(1)} ` +
+        `Q ${x1.toFixed(1)} ${turnY1.toFixed(1)}, ${(x1 + s1 * r).toFixed(1)} ${turnY1.toFixed(1)} ` +
+        `L ${(laneX - s1 * r).toFixed(1)} ${turnY1.toFixed(1)} ` +
+        `Q ${laneX.toFixed(1)} ${turnY1.toFixed(1)}, ${laneX.toFixed(1)} ${(turnY1 + r).toFixed(1)} ` +
+        `L ${laneX.toFixed(1)} ${(turnY2 - r).toFixed(1)} ` +
+        `Q ${laneX.toFixed(1)} ${turnY2.toFixed(1)}, ${(laneX + s2 * r).toFixed(1)} ${turnY2.toFixed(1)} ` +
+        `L ${(x2 - s2 * r).toFixed(1)} ${turnY2.toFixed(1)} ` +
+        `Q ${x2.toFixed(1)} ${turnY2.toFixed(1)}, ${x2.toFixed(1)} ${(turnY2 + r).toFixed(1)} ` +
+        `L ${x2.toFixed(1)} ${y2.toFixed(1)}`
+      );
+    };
 
     const placedPills = [];
     const overlaps = (a, b) => !(a.x2 < b.x1 || a.x1 > b.x2 || a.y2 < b.y1 || a.y1 > b.y2);
@@ -1784,24 +1953,27 @@
     let edgesSvg = "";
     let pillsSvg = "";
     const pairCount = {};
-    for (const e of edgeMap.values()) {
+    for (const [, e] of edgeEntries) {
       const pk = `${e.from}|${e.to}`;
       pairCount[pk] = (pairCount[pk] || 0) + 1;
     }
     const pairIdx = {};
+    let topBusCount = 0, botBusCount = 0;
+    let leftBusCount = 0, rightBusCount = 0;
 
-    for (const [ekey, e] of edgeMap.entries()) {
+    for (const [ekey, e] of edgeEntries) {
       const p1 = pos[e.from], p2 = pos[e.to];
       if (!p1 || !p2) continue;
       const pk = `${e.from}|${e.to}`;
       const idx = pairIdx[pk] || 0;
       pairIdx[pk] = idx + 1;
       const total = pairCount[pk];
-      const multiOffset = total > 1 ? (idx - (total - 1) / 2) * 58 : 0;
+      const multiOffset = total > 1 ? (idx - (total - 1) / 2) * 34 : 0;
 
       const t1 = tierOf[e.from] ?? 0, t2 = tierOf[e.to] ?? 0;
       const tierSpan = Math.abs(t2 - t1);
       const isEp = e.type === "client" || e.type === "internet";
+      const sameAxis = !vertical ? Math.abs(p1.y - p2.y) < 1 : Math.abs(p1.x - p2.x) < 1;
 
       let pathD = "";
       let evalPt;
@@ -1810,11 +1982,15 @@
         const dir = p2.x >= p1.x ? 1 : -1;
         const x1 = p1.x + (e.from === "__client__" ? ER : (NW / 2) * dir);
         const x2 = p2.x - (e.to === "__internet__" ? ER : (NW / 2) * dir);
-        const y1 = p1.y, y2 = p2.y;
+        // Snap laser-straight when two adjacent nodes share the exact row and have 1 edge
+        const useSnap = sameAxis && tierSpan === 1 && total === 1;
+        const y1 = p1.y + (useSnap ? 0 : (portOffsetOut[ekey] || 0));
+        const y2 = p2.y + (useSnap ? 0 : (portOffsetIn[ekey] || 0));
 
-        if (tierSpan >= 2 && !isEp) {
-          // Route cleanly outside intervening tier envelope so lines never cross through middle nodes
-          const lo = Math.min(t1, t2) + 1, hi = Math.max(t1, t2) - 1;
+        if (tierSpan >= 2 && dir > 0) {
+          // Architectural horizontal bus rail cleanly above or below intervening tiers
+          const lo = Math.max(0, Math.min(t1, t2) + 1);
+          const hi = Math.min(nonEmptyTiers.length - 1, Math.max(t1, t2) - 1);
           let midMinY = Infinity, midMaxY = -Infinity;
           for (let ti = lo; ti <= hi; ti++) {
             if (tierBoxes[ti]) {
@@ -1822,47 +1998,52 @@
               midMaxY = Math.max(midMaxY, tierBoxes[ti].maxY);
             }
           }
-          const avgY = (y1 + y2) / 2;
-          const goTop = avgY <= 0;
-          const targetPeakY = goTop
-            ? Math.min(y1, y2, midMinY) - 64 + multiOffset
-            : Math.max(y1, y2, midMaxY) + 64 + multiOffset;
-          const cx = (x1 + x2) / 2;
-          const cy = 2 * targetPeakY - 0.5 * (y1 + y2);
-          pathD = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
-          evalPt = (t) => ({
-            x: (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * cx + t * t * x2,
-            y: (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * cy + t * t * y2,
-          });
-          expandBounds(Math.min(x1, x2), targetPeakY - 18, Math.max(x1, x2), targetPeakY + 18);
-        } else if (multiOffset !== 0 || t1 === t2) {
-          const cx = (x1 + x2) / 2;
-          const cy = (y1 + y2) / 2 + (multiOffset || (y2 >= y1 ? 48 : -48));
-          pathD = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
-          evalPt = (t) => ({
-            x: (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * cx + t * t * x2,
-            y: (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * cy + t * t * y2,
-          });
-        } else {
+          if (!isFinite(midMinY)) { midMinY = Math.min(y1, y2) - NH / 2; midMaxY = Math.max(y1, y2) + NH / 2; }
+          const goTop = isEp ? ((y1 + y2) / 2 < 0) : ((y1 + y2) / 2 <= 0);
+          const laneIdx = goTop ? topBusCount++ : botBusCount++;
+          const laneY = goTop
+            ? Math.min(p1.y - NH / 2, p2.y - NH / 2, midMinY) - 44 - laneIdx * 36
+            : Math.max(p1.y + NH / 2, p2.y + NH / 2, midMaxY) + 44 + laneIdx * 36;
+          const turnX1 = x1 + 28 + laneIdx * 10;
+          const turnX2 = x2 - 28 - laneIdx * 10;
+          pathD = buildRoundedBusH(x1, y1, x2, y2, laneY, turnX1, turnX2);
+          evalPt = (t) => ({ x: turnX1 + 20 + (turnX2 - turnX1 - 40) * t, y: laneY });
+          expandBounds(Math.min(x1, x2), laneY - 18, Math.max(x1, x2), laneY + 18);
+        } else if (multiOffset !== 0) {
           const mx = (x1 + x2) / 2;
-          pathD = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+          const my = (y1 + y2) / 2 + multiOffset;
+          pathD = `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+          evalPt = (t) => ({
+            x: (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * mx + t * t * x2,
+            y: (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * my + t * t * y2,
+          });
+        } else if (Math.abs(y1 - y2) < 1.5) {
+          pathD = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+          evalPt = (t) => ({ x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t });
+        } else {
+          const dx = Math.abs(x2 - x1) * 0.48;
+          const c1x = x1 + dx * dir, c2x = x2 - dx * dir;
+          pathD = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${c1x.toFixed(1)} ${y1.toFixed(1)}, ${c2x.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
           evalPt = (t) => {
             const u = 1 - t;
             return {
-              x: u * u * u * x1 + 3 * u * u * t * mx + 3 * u * t * t * mx + t * t * t * x2,
+              x: u * u * u * x1 + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * x2,
               y: u * u * u * y1 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y2,
             };
           };
         }
       } else {
-        // Portrait vertical layout: top-to-bottom cubic S-curves & side-routing skip arcs
+        // Portrait vertical layout: top-to-bottom straight / cubic / rounded bus rails
         const dir = p2.y >= p1.y ? 1 : -1;
-        const x1 = p1.x, x2 = p2.x;
         const y1 = p1.y + (e.from === "__client__" ? ER : (NH / 2) * dir);
         const y2 = p2.y - (e.to === "__internet__" ? ER : (NH / 2) * dir);
+        const useSnap = sameAxis && tierSpan === 1 && total === 1;
+        const x1 = p1.x + (useSnap ? 0 : (portOffsetOut[ekey] || 0));
+        const x2 = p2.x + (useSnap ? 0 : (portOffsetIn[ekey] || 0));
 
-        if (tierSpan >= 2 && !isEp) {
-          const lo = Math.min(t1, t2) + 1, hi = Math.max(t1, t2) - 1;
+        if (tierSpan >= 2 && dir > 0) {
+          const lo = Math.max(0, Math.min(t1, t2) + 1);
+          const hi = Math.min(nonEmptyTiers.length - 1, Math.max(t1, t2) - 1);
           let midMinX = Infinity, midMaxX = -Infinity;
           for (let ti = lo; ti <= hi; ti++) {
             if (tierBoxes[ti]) {
@@ -1870,34 +2051,37 @@
               midMaxX = Math.max(midMaxX, tierBoxes[ti].maxX);
             }
           }
+          if (!isFinite(midMinX)) { midMinX = Math.min(x1, x2) - NW / 2; midMaxX = Math.max(x1, x2) + NW / 2; }
           const goLeft = (x1 + x2) / 2 <= 0;
-          const targetPeakX = goLeft
-            ? Math.min(x1, x2, midMinX) - 52 + multiOffset
-            : Math.max(x1, x2, midMaxX) + 52 + multiOffset;
-          const cx = 2 * targetPeakX - 0.5 * (x1 + x2);
-          const cy = (y1 + y2) / 2;
-          pathD = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
-          evalPt = (t) => ({
-            x: (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * cx + t * t * x2,
-            y: (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * cy + t * t * y2,
-          });
-          expandBounds(targetPeakX - 42, Math.min(y1, y2), targetPeakX + 42, Math.max(y1, y2));
-        } else if (multiOffset !== 0 || t1 === t2) {
-          const cx = (x1 + x2) / 2 + (multiOffset || 52);
-          const cy = (y1 + y2) / 2;
-          pathD = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
-          evalPt = (t) => ({
-            x: (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * cx + t * t * x2,
-            y: (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * cy + t * t * y2,
-          });
-        } else {
+          const laneIdx = goLeft ? leftBusCount++ : rightBusCount++;
+          const laneX = goLeft
+            ? Math.min(p1.x - NW / 2, p2.x - NW / 2, midMinX) - 44 - laneIdx * 34
+            : Math.max(p1.x + NW / 2, p2.x + NW / 2, midMaxX) + 44 + laneIdx * 34;
+          const turnY1 = y1 + 24 + laneIdx * 8;
+          const turnY2 = y2 - 24 - laneIdx * 8;
+          pathD = buildRoundedBusV(x1, y1, x2, y2, laneX, turnY1, turnY2);
+          evalPt = (t) => ({ x: laneX, y: turnY1 + 18 + (turnY2 - turnY1 - 36) * t });
+          expandBounds(laneX - 48, Math.min(y1, y2), laneX + 48, Math.max(y1, y2));
+        } else if (multiOffset !== 0) {
+          const mx = (x1 + x2) / 2 + multiOffset;
           const my = (y1 + y2) / 2;
-          pathD = `M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}`;
+          pathD = `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+          evalPt = (t) => ({
+            x: (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * mx + t * t * x2,
+            y: (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * my + t * t * y2,
+          });
+        } else if (Math.abs(x1 - x2) < 1.5) {
+          pathD = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+          evalPt = (t) => ({ x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t });
+        } else {
+          const dy = Math.abs(y2 - y1) * 0.48;
+          const c1y = y1 + dy * dir, c2y = y2 - dy * dir;
+          pathD = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${c1y.toFixed(1)}, ${x2.toFixed(1)} ${c2y.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
           evalPt = (t) => {
             const u = 1 - t;
             return {
               x: u * u * u * x1 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x2,
-              y: u * u * u * y1 + 3 * u * u * t * my + 3 * u * t * t * my + t * t * t * y2,
+              y: u * u * u * y1 + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * y2,
             };
           };
         }
@@ -1912,7 +2096,7 @@
       edgesSvg += `
         <g data-topo-click="edge" data-topo-id="${esc(ekey)}" style="cursor:pointer;">
           <path d="${pathD}" fill="none" stroke="transparent" stroke-width="20"/>
-          <path d="${pathD}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-opacity="${isEp ? 0.52 : 0.25}"/>
+          <path d="${pathD}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-opacity="${isEp ? 0.50 : 0.24}"/>
           <path d="${pathD}" fill="none" stroke="${col}" stroke-width="${sw}" class="${isEp ? "" : "topo-edge-flow"}" ${isDash ? 'stroke-dasharray="4 5"' : ""}/>
         </g>
       `;
@@ -1921,14 +2105,14 @@
         const lbl = `${e.type === "wg-tcp" ? "WG·TCP" : e.type === "wg" ? "WG" : e.type === "direct-lan" ? "IX" : "直转"}${e.rtt >= 0 ? ` · ${e.rtt}ms` : ""}`;
         const bw = Math.max(66, lbl.length * 7.6 + 20);
         let chosen = evalPt(0.5);
-        const candidates = [0.5, 0.37, 0.63, 0.29, 0.71, 0.23, 0.77];
+        const candidates = [0.5, 0.38, 0.62, 0.30, 0.70, 0.24, 0.76];
         let found = false;
         for (const t of candidates) {
           const pt = evalPt(t);
           if (pillFits(pt.x, pt.y, bw)) { chosen = pt; found = true; break; }
         }
         if (!found) {
-          for (const dy of [-24, 24, -44, 44]) {
+          for (const dy of [-26, 26, -46, 46]) {
             if (pillFits(chosen.x, chosen.y + dy, bw)) { chosen = { x: chosen.x, y: chosen.y + dy }; break; }
           }
         }
@@ -1944,25 +2128,39 @@
       }
     }
 
-    // Endpoints: Client & Internet (Enterprise Hardware Glyphs)
-    let nodesSvg = `
-      <g transform="translate(${pos.__client__.x}, ${pos.__client__.y})" filter="url(#topo-shadow)">
-        <circle r="${ER}" fill="url(#topo-node-glass)" stroke="${outerStroke}" stroke-width="1.2"/>
-        <g transform="translate(-8,-21)" fill="none" stroke="${accentPri}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="2" y="2" width="12" height="9" rx="1.5"/><path d="M5 14h6"/>
+    // Endpoints: Client & Internet (shown whenever at least 1 active chain exists)
+    let nodesSvg = "";
+    if (nonEmptyTiers.length > 0) {
+      nodesSvg += `
+        <g transform="translate(${pos.__client__.x}, ${pos.__client__.y})" filter="url(#topo-shadow)">
+          <circle r="${ER}" fill="url(#topo-node-glass)" stroke="${outerStroke}" stroke-width="1.2"/>
+          <g transform="translate(-8,-21)" fill="none" stroke="${accentPri}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="2" width="12" height="9" rx="1.5"/><path d="M5 14h6"/>
+          </g>
+          <text y="6" text-anchor="middle" font-size="11.5" font-weight="630" fill="${txtPri}">客户端</text>
+          <text y="19" text-anchor="middle" font-size="9.5" fill="${txtTer}">Entry</text>
         </g>
-        <text y="6" text-anchor="middle" font-size="11.5" font-weight="630" fill="${txtPri}">客户端</text>
-        <text y="19" text-anchor="middle" font-size="9.5" fill="${txtTer}">Entry</text>
-      </g>
-      <g transform="translate(${pos.__internet__.x}, ${pos.__internet__.y})" filter="url(#topo-shadow)">
-        <circle r="${ER}" fill="url(#topo-node-glass)" stroke="${outerStroke}" stroke-width="1.2"/>
-        <g transform="translate(-8,-21)" fill="none" stroke="${accentPri}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="8" cy="8" r="6.5"/><path d="M1.8 8h12.4M8 1.5a9.5 9.5 0 0 1 0 13M8 1.5a9.5 9.5 0 0 0 0 13"/>
+        <g transform="translate(${pos.__internet__.x}, ${pos.__internet__.y})" filter="url(#topo-shadow)">
+          <circle r="${ER}" fill="url(#topo-node-glass)" stroke="${outerStroke}" stroke-width="1.2"/>
+          <g transform="translate(-8,-21)" fill="none" stroke="${accentPri}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="8" r="6.5"/><path d="M1.8 8h12.4M8 1.5a9.5 9.5 0 0 1 0 13M8 1.5a9.5 9.5 0 0 0 0 13"/>
+          </g>
+          <text y="6" text-anchor="middle" font-size="11.5" font-weight="630" fill="${txtPri}">Internet</text>
+          <text y="19" text-anchor="middle" font-size="9.5" fill="${txtTer}">目标网络</text>
         </g>
-        <text y="6" text-anchor="middle" font-size="11.5" font-weight="630" fill="${txtPri}">Internet</text>
-        <text y="19" text-anchor="middle" font-size="9.5" fill="${txtTer}">目标网络</text>
-      </g>
-    `;
+      `;
+    }
+
+    // Subtle divider for idle/standby nodes not yet part of any chain
+    if (standbyDivider) {
+      const midX = (standbyDivider.x1 + standbyDivider.x2) / 2;
+      nodesSvg += `
+        <g opacity="0.72">
+          <line x1="${standbyDivider.x1.toFixed(1)}" y1="${standbyDivider.y.toFixed(1)}" x2="${standbyDivider.x2.toFixed(1)}" y2="${standbyDivider.y.toFixed(1)}" stroke="${outerStroke}" stroke-dasharray="4 5" stroke-width="1"/>
+          <text x="${midX.toFixed(1)}" y="${(standbyDivider.y - 8).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="550" fill="${txtTer}">未加入链路的待命节点</text>
+        </g>
+      `;
+    }
 
     // Enterprise Hardware Node Tiles in SVG (Roomy, High-Clarity Typography)
     for (const n of st.nodes) {
@@ -1971,13 +2169,14 @@
       const nt = latest.nodes?.[n.name] || { status: "offline" };
       const dotCol = nt.status === "online" ? topoPal.online : nt.status === "manual" ? topoPal.manual : topoPal.offline;
       const isSelected = APP.topoSelected?.kind === "node" && APP.topoSelected.id === n.name;
+      const isIdle = !activeSet.has(n.name);
       const strokeCol = isSelected ? selectStroke : outerStroke;
       const tags = [];
       if (n.exit_snell) tags.push(`Snell${n.snell_ver}`);
       if (n.exit_ss) tags.push("SS2022");
       if (n.exit_wg) tags.push("WG");
       if (n.exit_wgtcp) tags.push("WG-TCP");
-      const nameMax = vertical ? 11 : 14;
+      const nameMax = vertical ? 11 : 13;
       const dispName = n.name.length > nameMax ? `${n.name.slice(0, nameMax - 1)}…` : n.name;
       const subTxt = n.pub || (n.lan ? `IX ${n.lan}` : "无公网入口");
       const metaTxt = tags.length ? tags.join(" · ") : `${MODE_LABELS[n.mode]} · ${n.bb_ip}`;
@@ -1985,8 +2184,8 @@
       const metaMax = vertical ? 20 : 25;
 
       nodesSvg += `
-        <g transform="translate(${(p.x - NW / 2).toFixed(1)}, ${(p.y - NH / 2).toFixed(1)})" data-topo-click="node" data-topo-id="${esc(n.name)}" style="cursor:pointer;" filter="url(#topo-shadow)">
-          <rect width="${NW}" height="${NH}" rx="10" fill="url(#topo-node-glass)" stroke="${strokeCol}" stroke-width="${isSelected ? 2.1 : 1.15}"/>
+        <g transform="translate(${(p.x - NW / 2).toFixed(1)}, ${(p.y - NH / 2).toFixed(1)})" data-topo-click="node" data-topo-id="${esc(n.name)}" style="cursor:pointer;" filter="url(#topo-shadow)"${isIdle && !isSelected ? ' opacity="0.88"' : ""}>
+          <rect width="${NW}" height="${NH}" rx="10" fill="url(#topo-node-glass)" stroke="${strokeCol}" stroke-width="${isSelected ? 2.1 : 1.15}"${isIdle && !isSelected ? ' stroke-dasharray="5 4"' : ""}/>
           <rect x="0.8" y="12" width="3.5" height="${NH - 24}" rx="1.75" fill="${dotCol}"/>
           <g transform="translate(15,15)" fill="none" stroke="${txtTer}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
             <rect x="0.5" y="1" width="14" height="5.2" rx="1"/><rect x="0.5" y="8.4" width="14" height="5.2" rx="1"/>
@@ -2001,6 +2200,7 @@
       `;
     }
 
+    if (!isFinite(minX)) { minX = -200; minY = -120; maxX = 200; maxY = 120; }
     APP.topoBounds = { minX, minY, maxX, maxY };
     svg.setAttribute("viewBox", `0 0 ${stageW} ${stageH}`);
     svg.innerHTML = `${defsSvg}<g id="topo-viewport">${edgesSvg}${nodesSvg}${pillsSvg}</g>`;
