@@ -1,8 +1,9 @@
 /* ==========================================================================
    WireGuard-Relay Web Control Panel — Frontend SPA (Zero External Dependencies)
-   - Smooth HiDPI Canvas Spline Traffic Chart (Surge macOS style)
-   - Interactive Zoom/Pan SVG Network Topology + Inspector (Ubiquiti UniFi style)
+   - Smooth HiDPI Canvas Spline Traffic Chart
+   - Interactive Zoom/Pan SVG Network Topology + Inspector
    - Pure-JS ISO/IEC 18004 SVG QR Code Generator (Offline Byte Mode v1–v15)
+   - Dual Minimalist Theme Engine (Halftone Cyan Default + Woodland Sage)
    - Full CRUD & Streaming Job Console for all wgr.sh features
    ========================================================================== */
 (() => {
@@ -28,18 +29,164 @@
     "direct-lan": "IX 内网直转",
     direct: "iptables 直转",
   };
-  const HOP_COLORS = {
-    "wg-tcp": "#7c3aed",
-    wg: "#0fb872",
-    "direct-lan": "#e5930b",
-    direct: "#0891b2",
-  };
 
+  const PALETTES = {
+    unifi: {
+      id: "unifi",
+      name: "云网标准",
+      en: "UniFi Enterprise",
+      isDefault: true,
+      desc: "企业级网络控制台标准配色 · 浅色净灰白 · 深色曜石炭灰",
+      lightSwatches: ["#FFFFFF", "#F4F5F6", "#00B578", "#006FFF", "#212327"],
+      darkSwatches: ["#F4F5F7", "#006FFF", "#10C988", "#212327", "#131416"],
+      meta: { light: "#F4F5F6", dark: "#131416" },
+      chart: {
+        light: {
+          dotFill: "#FFFFFF",
+          rxTop: "rgba(0, 111, 255, 0.18)", rxMid: "rgba(0, 111, 255, 0.03)",
+          txTop: "rgba(115, 92, 232, 0.14)", txMid: "rgba(115, 92, 232, 0.02)",
+        },
+        dark: {
+          dotFill: "#1C1E22",
+          rxTop: "rgba(43, 132, 255, 0.24)", rxMid: "rgba(43, 132, 255, 0.04)",
+          txTop: "rgba(149, 125, 255, 0.19)", txMid: "rgba(149, 125, 255, 0.03)",
+        },
+      },
+      hops: {
+        light: { "wg-tcp": "#6852E5", wg: "#00A870", "direct-lan": "#D98200", direct: "#008EC9" },
+        dark:  { "wg-tcp": "#957DFF", wg: "#10C988", "direct-lan": "#F5A524", direct: "#32B3EB" },
+      },
+      topo: {
+        light: {
+          nodeTop: "#FFFFFF", nodeTopOp: "1", nodeBot: "#FAFBFD", nodeBotOp: "1",
+          pillTop: "#FFFFFF", pillBot: "#F6F7F9",
+          rim: "rgba(255,255,255,0.95)", outerStroke: "#DCE0E6",
+          selectStroke: "#006FFF", shadow: "#181D24", shadowOp: "0.07",
+          neutralEdge: "rgba(128,136,147,0.52)",
+          online: "#00B578", manual: "#D98200", offline: "#E03542",
+        },
+        dark: {
+          nodeTop: "#212429", nodeTopOp: "1", nodeBot: "#1B1D21", nodeBotOp: "1",
+          pillTop: "#23262C", pillBot: "#1B1E23",
+          rim: "rgba(255,255,255,0.06)", outerStroke: "#32363E",
+          selectStroke: "#2B84FF", shadow: "#000000", shadowOp: "0.42",
+          neutralEdge: "rgba(161,167,179,0.42)",
+          online: "#10C988", manual: "#F5A524", offline: "#F45B69",
+        },
+      },
+      qrInk: "#212327",
+    },
+    halftone: {
+      id: "halftone",
+      name: "青岚网点",
+      en: "Halftone Cyan",
+      isDefault: false,
+      desc: "浅色 Halftone Cyan · 深色 Night Halftone · 极简半调网点质感",
+      lightSwatches: ["#FFFFFF", "#EEF6FF", "#FF5CAE", "#00A3D9", "#0B3D91"],
+      darkSwatches: ["#D9FBFF", "#47C6FF", "#1F3FFF", "#0F121B", "#08090C"],
+      meta: { light: "#EEF6FF", dark: "#08090C" },
+      chart: {
+        light: {
+          dotFill: "#FFFFFF",
+          rxTop: "rgba(0, 163, 217, 0.20)", rxMid: "rgba(0, 163, 217, 0.04)",
+          txTop: "rgba(255, 92, 174, 0.16)", txMid: "rgba(255, 92, 174, 0.03)",
+        },
+        dark: {
+          dotFill: "#08090C",
+          rxTop: "rgba(71, 198, 255, 0.24)", rxMid: "rgba(71, 198, 255, 0.05)",
+          txTop: "rgba(31, 63, 255, 0.26)", txMid: "rgba(31, 63, 255, 0.05)",
+        },
+      },
+      hops: {
+        light: { "wg-tcp": "#CC3B85", wg: "#008EC2", "direct-lan": "#0B3D91", direct: "#3676B8" },
+        dark:  { "wg-tcp": "#7896FF", wg: "#47C6FF", "direct-lan": "#8AE4FF", direct: "#3E9EE0" },
+      },
+      topo: {
+        light: {
+          nodeTop: "#FFFFFF", nodeTopOp: "0.96", nodeBot: "#F2F8FF", nodeBotOp: "0.92",
+          pillTop: "#FFFFFF", pillBot: "#EEF6FF",
+          rim: "rgba(255,255,255,0.96)", outerStroke: "rgba(11,61,145,0.22)",
+          selectStroke: "#0B3D91", shadow: "#0B3D91", shadowOp: "0.08",
+          neutralEdge: "rgba(11,61,145,0.34)",
+          online: "#00A3D9", manual: "#CC3B85", offline: "#D63A59",
+        },
+        dark: {
+          nodeTop: "#141927", nodeTopOp: "0.94", nodeBot: "#0D1019", nodeBotOp: "0.92",
+          pillTop: "#141A29", pillBot: "#0E121D",
+          rim: "rgba(217,251,255,0.14)", outerStroke: "rgba(71,198,255,0.28)",
+          selectStroke: "#47C6FF", shadow: "#000000", shadowOp: "0.46",
+          neutralEdge: "rgba(141,166,196,0.40)",
+          online: "#47C6FF", manual: "#7896FF", offline: "#FF6B8A",
+        },
+      },
+      qrInk: "#0B3D91",
+    },
+    woodland: {
+      id: "woodland",
+      name: "松瓷等高",
+      en: "Woodland Sage",
+      isDefault: false,
+      desc: "浅色 Sage Porcelain · 深色 Woodland Green · 静谧等高线质感",
+      lightSwatches: ["#EDEED7", "#CEDBCB", "#A3B7A7", "#748E7C", "#AB9C7A"],
+      darkSwatches: ["#0B1514", "#1D3228", "#385841", "#699B7A", "#A1AB74"],
+      meta: { light: "#EDEED7", dark: "#0B1514" },
+      chart: {
+        light: {
+          dotFill: "#F7F8EE",
+          rxTop: "rgba(116, 142, 124, 0.20)", rxMid: "rgba(116, 142, 124, 0.05)",
+          txTop: "rgba(171, 156, 122, 0.18)", txMid: "rgba(171, 156, 122, 0.04)",
+        },
+        dark: {
+          dotFill: "#0B1514",
+          rxTop: "rgba(105, 155, 122, 0.24)", rxMid: "rgba(105, 155, 122, 0.06)",
+          txTop: "rgba(161, 171, 116, 0.20)", txMid: "rgba(161, 171, 116, 0.04)",
+        },
+      },
+      hops: {
+        light: { "wg-tcp": "#8D7C5A", wg: "#4B6E58", "direct-lan": "#AB9C7A", direct: "#748E7C" },
+        dark:  { "wg-tcp": "#A1AB74", wg: "#699B7A", "direct-lan": "#B8BA88", direct: "#88AA94" },
+      },
+      topo: {
+        light: {
+          nodeTop: "#F8F9F1", nodeTopOp: "0.95", nodeBot: "#EDF0E2", nodeBotOp: "0.90",
+          pillTop: "#FAFBF4", pillBot: "#EEF1E3",
+          rim: "rgba(255,255,250,0.88)", outerStroke: "rgba(116,142,124,0.32)",
+          selectStroke: "#1D3228", shadow: "#14221D", shadowOp: "0.08",
+          neutralEdge: "rgba(116,142,124,0.48)",
+          online: "#4B6E58", manual: "#AB9C7A", offline: "#A8544B",
+        },
+        dark: {
+          nodeTop: "#233B2F", nodeTopOp: "0.92", nodeBot: "#172921", nodeBotOp: "0.88",
+          pillTop: "#1F352B", pillBot: "#15251E",
+          rim: "rgba(237,238,215,0.14)", outerStroke: "rgba(105,155,122,0.30)",
+          selectStroke: "#A1AB74", shadow: "#000000", shadowOp: "0.38",
+          neutralEdge: "rgba(163,183,167,0.45)",
+          online: "#699B7A", manual: "#A1AB74", offline: "#D47A70",
+        },
+      },
+      qrInk: "#0B1514",
+    },
+  };
+  const PALETTE_ORDER = ["unifi", "halftone", "woodland"];
+  const PALETTE_STORAGE_KEY = "wgr-palette-v2";
+
+  function getPalette(id = APP.palette) {
+    return PALETTES[id] || PALETTES.unifi;
+  }
+
+  function hopColor(type, isDark) {
+    const map = getPalette().hops[isDark ? "dark" : "light"];
+    return map[type] || map.wg;
+  }
+
+  const savedPalette = localStorage.getItem(PALETTE_STORAGE_KEY);
   const APP = {
     csrf: "",
     demo: false,
     tls: false,
-    version: "1.6.0",
+    domain: "",
+    proxyMode: "",
+    version: "1.6.1",
     route: "dashboard",
     state: null,
     telemetry: null,
@@ -56,7 +203,9 @@
     pollTimer: null,
     jobTimer: null,
     drawerOpen: false,
-    theme: localStorage.getItem("wgr-theme") || "light",
+    mobileMenuOpen: false,
+    palette: PALETTES[savedPalette] ? savedPalette : "unifi",
+    theme: localStorage.getItem("wgr-theme") === "dark" ? "dark" : "light",
   };
 
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -424,7 +573,7 @@
           if (q.modules[r][c]) d += `M${c + pad},${r + pad}h1v1h-1z`;
         }
       }
-      return `<svg viewBox="0 0 ${dim} ${dim}" xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges"><rect width="${dim}" height="${dim}" fill="#fff"/><path d="${d}" fill="#0f172a"/></svg>`;
+      return `<svg viewBox="0 0 ${dim} ${dim}" xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges"><rect width="${dim}" height="${dim}" fill="#fff"/><path d="${d}" fill="${getPalette().qrInk}"/></svg>`;
     }
 
     return { toSVG };
@@ -453,28 +602,64 @@
   }
 
   // ========================================================================
-  //  Theme & Shell Controls
+  //  Theme, Palette & Shell Controls
   // ========================================================================
+  function syncMetaThemeColor() {
+    const metaTheme = $("#meta-theme-color");
+    if (!metaTheme) return;
+    const p = getPalette();
+    metaTheme.setAttribute("content", APP.theme === "dark" ? p.meta.dark : p.meta.light);
+  }
+
+  function applyPalette(paletteId, notify = false, persist = true) {
+    const next = PALETTES[paletteId] ? paletteId : "unifi";
+    APP.palette = next;
+    document.documentElement.setAttribute("data-palette", next);
+    if (persist) localStorage.setItem(PALETTE_STORAGE_KEY, next);
+    syncMetaThemeColor();
+    if (APP.route === "dashboard") drawTrafficChart();
+    if (APP.route === "topology") renderTopology();
+    if (APP.route === "exports" && APP.exports) renderExports();
+    if (APP.route === "settings") renderSettings();
+    if (notify) toast(`已切换主题：${PALETTES[next].name} (${PALETTES[next].en})`, "info");
+  }
+
   function applyTheme(theme) {
-    APP.theme = theme;
-    document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("wgr-theme", theme);
+    APP.theme = theme === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", APP.theme);
+    localStorage.setItem("wgr-theme", APP.theme);
+    syncMetaThemeColor();
     const icon = $("#theme-icon");
     if (icon) {
-      icon.innerHTML = theme === "dark"
+      icon.innerHTML = APP.theme === "dark"
         ? `<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>`
         : `<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>`;
     }
     if (APP.route === "dashboard") drawTrafficChart();
     if (APP.route === "topology") renderTopology();
+    if (APP.route === "settings") renderSettings();
+  }
+
+  function openMobileMenu() {
+    $("#sidebar").classList.add("mobile-open");
+    $("#sidebar-backdrop").classList.add("open");
+    APP.mobileMenuOpen = true;
+  }
+
+  function closeMobileMenu() {
+    $("#sidebar").classList.remove("mobile-open");
+    $("#sidebar-backdrop").classList.remove("open");
+    APP.mobileMenuOpen = false;
   }
 
   function showLogin() {
     stopPolling();
+    closeMobileMenu();
     $("#app-shell").classList.add("hidden");
     $("#login-shell").classList.remove("hidden");
     $("#login-ver").textContent = `WireGuard-Relay v${APP.version}`;
-    $("#login-tls").textContent = APP.tls ? "HTTPS TLS 加密保护" : "本地安全通道";
+    const proxyLbl = APP.domain ? `反向代理 · ${APP.domain}` : (APP.tls ? "HTTPS TLS 加密保护" : "本地预览模式");
+    $("#login-tls").textContent = proxyLbl;
     $("#login-demo-hint").classList.toggle("hidden", !APP.demo);
     $("#login-error").classList.add("hidden");
     setTimeout(() => $("#login-password").focus(), 40);
@@ -564,6 +749,7 @@
     $("#badge-forwards").textContent = st.forwards.length;
     $("#badge-dirty").classList.toggle("hidden", !st.dirty);
     $("#topbar-dirty").classList.toggle("hidden", !st.dirty);
+    $("#tab-dirty-dot")?.classList.toggle("hidden", !st.dirty);
     updateTopSpeed();
   }
 
@@ -577,9 +763,24 @@
   function navigate(route) {
     if (!ROUTE_TITLES[route]) route = "dashboard";
     APP.route = route;
+    closeMobileMenu();
     $("#page-title").textContent = ROUTE_TITLES[route];
     $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.route === route));
+    const primaryTabs = ["dashboard", "topology", "nodes", "chains"];
+    $$("#mobile-tabbar .tab-item").forEach((b) => {
+      const t = b.dataset.tab;
+      const act = primaryTabs.includes(route) ? t === route : t === "__more__";
+      b.classList.toggle("active", act);
+    });
+    const vp = $("#viewport");
+    if (vp) vp.scrollTop = 0;
     renderCurrentView();
+    const root = $("#view-root");
+    if (root) {
+      root.classList.remove("view-enter");
+      void root.offsetWidth;
+      root.classList.add("view-enter");
+    }
     if (route === "exports") loadExports();
     if (route === "deploy" || route === "diagnostics" || route === "bbr") loadJobsList();
   }
@@ -621,41 +822,52 @@
       ...st.chains.map((c) => `<option value="chain:${esc(c.name)}"${APP.chartScope === `chain:${c.name}` ? " selected" : ""}>链路 · ${esc(c.label)}</option>`),
     ].join("");
 
+    const nodePct = sum.nodes_total ? Math.round(((sum.nodes_online || 0) / sum.nodes_total) * 100) : 0;
+    const chainPct = sum.chains_total ? Math.round(((sum.chains_healthy || 0) / sum.chains_total) * 100) : 0;
+    const liveTot = (sum.dn_bps || 0) + (sum.up_bps || 0);
+    const liveRxPct = liveTot > 0 ? Math.max(4, Math.min(96, Math.round(((sum.dn_bps || 0) / liveTot) * 100))) : 50;
+    const byteTot = (sum.dn_bytes || 0) + (sum.up_bytes || 0);
+    const byteRxPct = byteTot > 0 ? Math.max(4, Math.min(96, Math.round(((sum.dn_bytes || 0) / byteTot) * 100))) : 50;
+
     $("#view-root").innerHTML = `
       <div class="grid grid-4" style="margin-bottom:16px;">
         <div class="kpi-card">
           <div class="kpi-top">
             <span>在线节点</span>
-            <span class="kpi-icon emerald"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="6" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/></svg></span>
+            <span class="kpi-icon emerald"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6.5" rx="1.5"/><rect x="3" y="13.5" width="18" height="6.5" rx="1.5"/><circle cx="6.75" cy="7.25" r="0.9" fill="currentColor" stroke="none"/><circle cx="6.75" cy="16.75" r="0.9" fill="currentColor" stroke="none"/><path d="M13.5 7.25h4M13.5 16.75h4"/></svg></span>
           </div>
           <div class="kpi-val num" id="kpi-nodes">${sum.nodes_online} <small>/ ${sum.nodes_total}</small></div>
+          <div class="kpi-bar"><i class="kpi-bar-seg emerald" id="kpi-nodes-bar" style="width:${nodePct}%;"></i></div>
           <div class="kpi-foot"><span>骨干隧道活跃</span><span class="num" id="kpi-tunnels">${sum.tunnels_up} / ${sum.tunnels_total}</span></div>
         </div>
 
         <div class="kpi-card">
           <div class="kpi-top">
             <span>健康链路</span>
-            <span class="kpi-icon violet"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span>
+            <span class="kpi-icon violet"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.2"/><circle cx="19" cy="6.5" r="2.2"/><circle cx="19" cy="17.5" r="2.2"/><path d="M7.2 11.2L16.8 7.3M7.2 12.8l9.6 3.9"/></svg></span>
           </div>
           <div class="kpi-val num" id="kpi-chains">${sum.chains_healthy} <small>/ ${sum.chains_total}</small></div>
+          <div class="kpi-bar"><i class="kpi-bar-seg emerald" id="kpi-chains-bar" style="width:${chainPct}%;"></i></div>
           <div class="kpi-foot"><span>普通端口转发</span><span class="num">${st.forwards.length} 条</span></div>
         </div>
 
         <div class="kpi-card">
           <div class="kpi-top">
             <span>实时下行吞吐</span>
-            <span class="kpi-icon emerald"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M19 12l-7 7-7-7"/></svg></span>
+            <span class="kpi-icon blue"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5v14"/><path d="M7 13.5l5 5 5-5"/></svg></span>
           </div>
-          <div class="kpi-val num" style="color:var(--accent-emerald);" id="kpi-dn">${fmtBps(sum.dn_bps)}</div>
-          <div class="kpi-foot"><span>实时上行</span><span class="num" style="color:var(--accent-blue);font-weight:600;" id="kpi-up">↑ ${fmtBps(sum.up_bps)}</span></div>
+          <div class="kpi-val num" style="color:var(--chart-rx);" id="kpi-dn">${fmtBps(sum.dn_bps)}</div>
+          <div class="kpi-bar"><i class="kpi-bar-seg rx" id="kpi-live-rx-bar" style="width:${liveRxPct}%;"></i><i class="kpi-bar-seg tx" id="kpi-live-tx-bar" style="width:${100 - liveRxPct}%;"></i></div>
+          <div class="kpi-foot"><span>实时上行</span><span class="num" style="color:var(--chart-tx);font-weight:600;" id="kpi-up">↑ ${fmtBps(sum.up_bps)}</span></div>
         </div>
 
         <div class="kpi-card">
           <div class="kpi-top">
             <span>累计转发流量</span>
-            <span class="kpi-icon blue"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M18 17V9M13 17V5M8 17v-3"/></svg></span>
+            <span class="kpi-icon blue"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5h16"/><path d="M7.5 16v-4.5"/><path d="M12 16V7.5"/><path d="M16.5 16v-6.5"/></svg></span>
           </div>
           <div class="kpi-val num" id="kpi-total">${fmtBytes((sum.up_bytes || 0) + (sum.dn_bytes || 0))}</div>
+          <div class="kpi-bar"><i class="kpi-bar-seg rx" id="kpi-tot-rx-bar" style="width:${byteRxPct}%;"></i><i class="kpi-bar-seg tx" id="kpi-tot-tx-bar" style="width:${100 - byteRxPct}%;"></i></div>
           <div class="kpi-foot num"><span id="kpi-tot-up">↑ ${fmtBytes(sum.up_bytes)}</span><span id="kpi-tot-dn">↓ ${fmtBytes(sum.dn_bytes)}</span></div>
         </div>
       </div>
@@ -677,12 +889,24 @@
             </div>
           </div>
           <div class="card-body" style="padding-top:12px;">
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-              <div class="chart-legend">
-                <span><i class="legend-dot" style="background:var(--accent-emerald);"></i>下行速率 (RX)</span>
-                <span><i class="legend-dot" style="background:var(--accent-blue);"></i>上行速率 (TX)</span>
+            <div class="chart-metrics">
+              <div class="chart-metric-group">
+                <div class="chart-metric">
+                  <i class="chart-metric-bar rx"></i>
+                  <div class="chart-metric-meta">
+                    <span class="chart-metric-lbl">下行速率 (RX)</span>
+                    <span class="chart-metric-val num"><span id="chart-live-rx">${fmtBps(sum.dn_bps)}</span><small id="chart-peak-rx">峰值 --</small></span>
+                  </div>
+                </div>
+                <div class="chart-metric">
+                  <i class="chart-metric-bar tx"></i>
+                  <div class="chart-metric-meta">
+                    <span class="chart-metric-lbl">上行速率 (TX)</span>
+                    <span class="chart-metric-val num"><span id="chart-live-tx">${fmtBps(sum.up_bps)}</span><small id="chart-peak-tx">峰值 --</small></span>
+                  </div>
+                </div>
               </div>
-              <span class="muted num" style="font-size:11.5px;" id="chart-peak">峰值 --</span>
+              <span class="muted num" style="font-size:11.5px;white-space:nowrap;" id="chart-peak">采样 2.5s</span>
             </div>
             <div class="chart-stage">
               <canvas id="traffic-canvas" class="chart-canvas"></canvas>
@@ -791,6 +1015,20 @@
     setTxt("kpi-tot-up", `↑ ${fmtBytes(sum.up_bytes)}`);
     setTxt("kpi-tot-dn", `↓ ${fmtBytes(sum.dn_bytes)}`);
 
+    const setW = (id, pct) => { const el = document.getElementById(id); if (el) el.style.width = `${pct}%`; };
+    const nTot = sum.nodes_total ?? st.nodes.length;
+    const cTot = sum.chains_total ?? st.chains.length;
+    setW("kpi-nodes-bar", nTot ? Math.round(((sum.nodes_online || 0) / nTot) * 100) : 0);
+    setW("kpi-chains-bar", cTot ? Math.round(((sum.chains_healthy || 0) / cTot) * 100) : 0);
+    const lTot = (sum.dn_bps || 0) + (sum.up_bps || 0);
+    const lRx = lTot > 0 ? Math.max(4, Math.min(96, Math.round(((sum.dn_bps || 0) / lTot) * 100))) : 50;
+    setW("kpi-live-rx-bar", lRx);
+    setW("kpi-live-tx-bar", 100 - lRx);
+    const bTot = (sum.dn_bytes || 0) + (sum.up_bytes || 0);
+    const bRx = bTot > 0 ? Math.max(4, Math.min(96, Math.round(((sum.dn_bytes || 0) / bTot) * 100))) : 50;
+    setW("kpi-tot-rx-bar", bRx);
+    setW("kpi-tot-tx-bar", 100 - bRx);
+
     // Backbone tunnels
     const tBox = $("#dash-tunnels");
     if (tBox) {
@@ -862,21 +1100,23 @@
 
           return `
             <tr>
-              <td>
-                <div style="font-weight:650;">${esc(c.label)}</div>
-                <div class="mono muted" style="font-size:11.5px;">${esc(c.effective_host)}:${esc(c.effective_port)}</div>
+              <td data-mobile="head">
+                <div>
+                  <div style="font-weight:650;">${esc(c.label)}</div>
+                  <div class="mono muted" style="font-size:11.5px;">${esc(c.effective_host)}:${esc(c.effective_port)}</div>
+                </div>
               </td>
-              <td><span class="pill ${svcColor}">${esc(c.svc_label)}</span></td>
-              <td>${ribbon}</td>
-              <td class="num">
-                <div style="color:var(--accent-emerald);font-weight:600;">↓ ${fmtBps(ct.dn_bps)}</div>
-                <div style="color:var(--accent-blue);font-size:11.5px;">↑ ${fmtBps(ct.up_bps)}</div>
+              <td data-label="协议"><span class="pill ${svcColor}">${esc(c.svc_label)}</span></td>
+              <td data-label="转发通路" data-mobile="full">${ribbon}</td>
+              <td data-label="实时速率" class="num">
+                <div style="color:var(--chart-rx);font-weight:600;">↓ ${fmtBps(ct.dn_bps)}</div>
+                <div style="color:var(--chart-tx);font-size:11.5px;">↑ ${fmtBps(ct.up_bps)}</div>
               </td>
-              <td class="num">
+              <td data-label="累计流量" class="num">
                 <div>↓ ${fmtBytes(ct.dn_bytes)}</div>
                 <div class="muted" style="font-size:11.5px;">↑ ${fmtBytes(ct.up_bytes)}</div>
               </td>
-              <td>${cliHtml}</td>
+              <td data-label="出口 / 客户端" data-mobile="full"><div>${cliHtml}</div></td>
             </tr>
           `;
         }).join("");
@@ -905,15 +1145,15 @@
         }).join("") || `<span class="muted">${esc(nt.reason || "未部署")}</span>`;
         return `
           <tr>
-            <td><strong>${esc(n.name)}</strong> <span class="muted mono" style="font-size:11.5px;">#${n.id}</span></td>
-            <td>${stPill}</td>
-            <td class="num">${fmtUptime(nt.uptime)}</td>
-            <td class="num">${nt.status === "online" ? Number(nt.load || 0).toFixed(2) : "-"}</td>
-            <td class="num">
-              ${nt.status === "online" ? `<span class="meter-bar"><span class="meter-fill ${memCls}" style="width:${memPct}%;"></span></span> <span style="margin-left:6px;">${memPct}%</span>` : "-"}
+            <td data-mobile="head"><div><strong>${esc(n.name)}</strong> <span class="muted mono" style="font-size:11.5px;">#${n.id}</span></div></td>
+            <td data-label="状态">${stPill}</td>
+            <td data-label="运行时间" class="num">${fmtUptime(nt.uptime)}</td>
+            <td data-label="负载" class="num">${nt.status === "online" ? Number(nt.load || 0).toFixed(2) : "-"}</td>
+            <td data-label="内存" class="num">
+              ${nt.status === "online" ? `<span><span class="meter-bar"><span class="meter-fill ${memCls}" style="width:${memPct}%;"></span></span> <span style="margin-left:6px;">${memPct}%</span></span>` : "-"}
             </td>
-            <td>${bbrHtml}</td>
-            <td>${comps}</td>
+            <td data-label="BBR / 队列"><div>${bbrHtml}</div></td>
+            <td data-label="运行组件" data-mobile="full"><div>${comps}</div></td>
           </tr>
         `;
       }).join("");
@@ -928,17 +1168,26 @@
   function bindChartHover() {
     const canvas = $("#traffic-canvas");
     if (!canvas) return;
-    canvas.addEventListener("mousemove", (e) => {
+    const setX = (clientX) => {
       const rect = canvas.getBoundingClientRect();
-      chartHoverX = e.clientX - rect.left;
+      chartHoverX = clientX - rect.left;
       drawTrafficChart();
-    });
-    canvas.addEventListener("mouseleave", () => {
+    };
+    const clearX = () => {
       chartHoverX = null;
       const tip = $("#chart-tooltip");
       if (tip) tip.classList.remove("visible");
       drawTrafficChart();
-    });
+    };
+    canvas.addEventListener("mousemove", (e) => setX(e.clientX));
+    canvas.addEventListener("mouseleave", clearX);
+    canvas.addEventListener("touchstart", (e) => {
+      if (e.touches.length === 1) setX(e.touches[0].clientX);
+    }, { passive: true });
+    canvas.addEventListener("touchmove", (e) => {
+      if (e.touches.length === 1) setX(e.touches[0].clientX);
+    }, { passive: true });
+    canvas.addEventListener("touchend", clearX, { passive: true });
   }
 
   function drawTrafficChart() {
@@ -960,15 +1209,18 @@
     ctx.clearRect(0, 0, W, H);
 
     const series = APP.telemetry?.series || [];
-    const padL = 62, padR = 14, padT = 14, padB = 26;
+    const compact = W < 460;
+    const padL = compact ? 60 : 64, padR = 14, padT = 14, padB = 26;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
 
     const style = getComputedStyle(document.documentElement);
-    const colBlue = style.getPropertyValue("--accent-blue").trim() || "#006fff";
-    const colGreen = style.getPropertyValue("--accent-emerald").trim() || "#0fb872";
-    const colGrid = style.getPropertyValue("--chart-grid").trim() || "rgba(15,23,42,0.07)";
-    const colText = style.getPropertyValue("--text-tertiary").trim() || "#8492a6";
+    const isDark = APP.theme === "dark";
+    const chartPal = getPalette().chart[isDark ? "dark" : "light"];
+    const colTx = style.getPropertyValue("--chart-tx").trim() || "#FF5CAE";
+    const colRx = style.getPropertyValue("--chart-rx").trim() || "#00A3D9";
+    const colGrid = style.getPropertyValue("--chart-grid").trim() || "rgba(11,61,145,0.09)";
+    const colText = style.getPropertyValue("--text-tertiary").trim() || "#7186A6";
 
     let maxVal = 1_000_000; // minimum 1 Mbps scale
     for (const pt of series) {
@@ -980,14 +1232,23 @@
     maxVal = Math.ceil((maxVal * 1.15) / mag) * mag;
 
     const peakEl = $("#chart-peak");
-    if (peakEl && series.length) {
+    const liveRxEl = $("#chart-live-rx");
+    const liveTxEl = $("#chart-live-tx");
+    const peakRxEl = $("#chart-peak-rx");
+    const peakTxEl = $("#chart-peak-tx");
+    if (series.length) {
+      const lastPt = series[series.length - 1];
       const pDn = Math.max(...series.map((p) => p.dn_bps));
       const pUp = Math.max(...series.map((p) => p.up_bps));
-      peakEl.textContent = `峰值 ↓ ${fmtBps(pDn)}  ·  ↑ ${fmtBps(pUp)}`;
+      if (liveRxEl) liveRxEl.textContent = fmtBps(lastPt.dn_bps);
+      if (liveTxEl) liveTxEl.textContent = fmtBps(lastPt.up_bps);
+      if (peakRxEl) peakRxEl.textContent = `峰值 ${fmtBps(pDn)}`;
+      if (peakTxEl) peakTxEl.textContent = `峰值 ${fmtBps(pUp)}`;
+      if (peakEl) peakEl.textContent = compact ? `峰 ↓${fmtBps(pDn)}` : `合计峰值 ${fmtBps(Math.max(...series.map((p) => (p.dn_bps || 0) + (p.up_bps || 0))))}`;
     }
 
-    // Horizontal gridlines & Y labels
-    ctx.font = `500 11px ${style.getPropertyValue("--font-mono")}`;
+    // Enterprise dashed horizontal gridlines & solid baseline axis
+    ctx.font = `500 10.5px ${style.getPropertyValue("--font-mono")}`;
     ctx.fillStyle = colText;
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
@@ -997,12 +1258,15 @@
       const val = maxVal * (1 - i / rows);
       ctx.strokeStyle = colGrid;
       ctx.lineWidth = 1;
+      if (i < rows) ctx.setLineDash([2, 3]);
+      else ctx.setLineDash([]);
       ctx.beginPath();
       ctx.moveTo(padL, Math.round(y) + 0.5);
       ctx.lineTo(W - padR, Math.round(y) + 0.5);
       ctx.stroke();
       ctx.fillText(fmtBps(val), padL - 8, y);
     }
+    ctx.setLineDash([]);
 
     if (series.length < 2) {
       ctx.textAlign = "center";
@@ -1015,14 +1279,14 @@
 
     // X time ticks (edge-aligned so leftmost/rightmost timestamps never clip)
     ctx.textBaseline = "top";
-    const ticks = Math.min(5, series.length);
+    const ticks = Math.min(compact ? 3 : 5, series.length);
     for (let i = 0; i < ticks; i++) {
       const idx = Math.round(((series.length - 1) * i) / (ticks - 1));
       ctx.textAlign = i === 0 ? "left" : i === ticks - 1 ? "right" : "center";
       ctx.fillText(fmtTime(series[idx].ts), xOf(idx), H - padB + 8);
     }
 
-    function drawSpline(key, color, alphaTop) {
+    function drawSpline(key, color, alphaTop, alphaMid, strokeWidth) {
       const pts = series.map((p, i) => [xOf(i), yOf(p[key] || 0)]);
       const trace = () => {
         ctx.beginPath();
@@ -1040,27 +1304,39 @@
         }
       };
 
-      // Area fill
+      // Clean vertical area wash
       trace();
       ctx.lineTo(pts[pts.length - 1][0], padT + plotH);
       ctx.lineTo(pts[0][0], padT + plotH);
       ctx.closePath();
       const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
       grad.addColorStop(0, alphaTop);
+      grad.addColorStop(0.65, alphaMid);
       grad.addColorStop(1, "rgba(0,0,0,0)");
       ctx.fillStyle = grad;
       ctx.fill();
 
-      // Crisp stroke
+      // Precision spline stroke
       trace();
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2.1;
+      ctx.lineWidth = strokeWidth;
       ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.stroke();
+
+      // Crisp ringed live edge anchor
+      const last = pts[pts.length - 1];
+      ctx.fillStyle = chartPal.dotFill;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(last[0], last[1], 3.2, 0, Math.PI * 2);
+      ctx.fill();
       ctx.stroke();
     }
 
-    drawSpline("dn_bps", colGreen, "rgba(15, 184, 114, 0.22)");
-    drawSpline("up_bps", colBlue, "rgba(0, 111, 255, 0.16)");
+    drawSpline("dn_bps", colRx, chartPal.rxTop, chartPal.rxMid, 2.0);
+    drawSpline("up_bps", colTx, chartPal.txTop, chartPal.txMid, 1.75);
 
     // Crosshair hover inspection
     const tip = $("#chart-tooltip");
@@ -1074,17 +1350,17 @@
 
       ctx.strokeStyle = colText;
       ctx.lineWidth = 1;
-      ctx.setLineDash([3, 3]);
+      ctx.setLineDash([2, 3]);
       ctx.beginPath();
       ctx.moveTo(cx, padT);
       ctx.lineTo(cx, padT + plotH);
       ctx.stroke();
       ctx.setLineDash([]);
 
-      for (const [y, col] of [[yDn, colGreen], [yUp, colBlue]]) {
-        ctx.fillStyle = "#fff";
+      for (const [y, col] of [[yDn, colRx], [yUp, colTx]]) {
+        ctx.fillStyle = chartPal.dotFill;
         ctx.strokeStyle = col;
-        ctx.lineWidth = 2.4;
+        ctx.lineWidth = 2.2;
         ctx.beginPath();
         ctx.arc(cx, y, 4, 0, Math.PI * 2);
         ctx.fill();
@@ -1093,11 +1369,12 @@
 
       if (tip) {
         tip.innerHTML = `
-          <div class="mono muted" style="font-size:11px;margin-bottom:4px;">${fmtTime(pt.ts)}</div>
-          <div class="num" style="color:var(--accent-emerald);font-weight:650;">↓ 下行 ${fmtBps(pt.dn_bps)}</div>
-          <div class="num" style="color:var(--accent-blue);font-weight:650;">↑ 上行 ${fmtBps(pt.up_bps)}</div>
+          <div class="mono muted" style="font-size:10.5px;margin-bottom:5px;">${fmtTime(pt.ts)}</div>
+          <div class="chart-tip-row"><span style="display:inline-flex;align-items:center;gap:6px;"><i class="legend-dot" style="background:var(--chart-rx);margin:0;"></i>下行 RX</span><strong class="num" style="color:var(--chart-rx);">${fmtBps(pt.dn_bps)}</strong></div>
+          <div class="chart-tip-row"><span style="display:inline-flex;align-items:center;gap:6px;"><i class="legend-dot" style="background:var(--chart-tx);margin:0;"></i>上行 TX</span><strong class="num" style="color:var(--chart-tx);">${fmtBps(pt.up_bps)}</strong></div>
+          <div class="chart-tip-row total"><span>总吞吐</span><span class="num">${fmtBps((pt.dn_bps || 0) + (pt.up_bps || 0))}</span></div>
         `;
-        const left = cx + 14 + 160 > W ? cx - 168 : cx + 14;
+        const left = cx + 14 + 172 > W ? cx - 180 : cx + 14;
         tip.style.left = `${Math.max(8, left)}px`;
         tip.style.top = `${Math.max(10, Math.min(yDn, yUp) - 10)}px`;
         tip.classList.add("visible");
@@ -1106,7 +1383,7 @@
   }
 
   // ========================================================================
-  //  VIEW 2: Interactive SVG Network Topology (Ubiquiti UniFi Style)
+  //  VIEW 2: Interactive SVG Network Topology
   // ========================================================================
   function renderTopologyPage() {
     $("#view-root").innerHTML = `
@@ -1114,10 +1391,10 @@
         <div class="topo-stage" id="topo-stage">
           <svg id="topo-svg" class="topo-svg" xmlns="http://www.w3.org/2000/svg"></svg>
           <div class="topo-legend">
-            <span class="topo-legend-item"><i class="topo-line" style="background:#7c3aed;"></i>WG-TCP 伪装</span>
-            <span class="topo-legend-item"><i class="topo-line" style="background:#0fb872;"></i>WireGuard</span>
-            <span class="topo-legend-item"><i class="topo-line" style="background:#e5930b;"></i>IX 内网直转</span>
-            <span class="topo-legend-item"><i class="topo-line" style="background:#0891b2;"></i>iptables 直转</span>
+            <span class="topo-legend-item"><i class="topo-line" style="background:var(--accent-violet);"></i>WG-TCP 伪装</span>
+            <span class="topo-legend-item"><i class="topo-line" style="background:var(--accent-emerald);"></i>WireGuard</span>
+            <span class="topo-legend-item"><i class="topo-line" style="background:var(--accent-amber);"></i>IX 内网直转</span>
+            <span class="topo-legend-item"><i class="topo-line" style="background:var(--accent-cyan);"></i>iptables 直转</span>
           </div>
           <div class="topo-controls">
             <button class="btn btn-ghost btn-sm" id="topo-zoom-in" title="放大">+</button>
@@ -1138,11 +1415,12 @@
 
     const stage = $("#topo-stage");
     let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    let pinchDist = 0, pinchScale = 1;
 
     stage.addEventListener("wheel", (e) => {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.1 : 0.9;
-      APP.topoTransform.k = Math.max(0.45, Math.min(2.2, APP.topoTransform.k * factor));
+      APP.topoTransform.k = Math.max(0.45, Math.min(2.4, APP.topoTransform.k * factor));
       applyTopoTransform();
     }, { passive: false });
 
@@ -1160,7 +1438,35 @@
     });
     window.addEventListener("mouseup", () => { dragging = false; });
 
-    $("#topo-zoom-in").addEventListener("click", () => { APP.topoTransform.k = Math.min(2.2, APP.topoTransform.k * 1.18); applyTopoTransform(); });
+    // iOS / Touch 1-finger pan + 2-finger pinch-to-zoom
+    const touchDist = (t1, t2) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+    stage.addEventListener("touchstart", (e) => {
+      if (e.touches.length === 1 && !e.target.closest("[data-topo-click]")) {
+        dragging = true;
+        sx = e.touches[0].clientX; sy = e.touches[0].clientY;
+        ox = APP.topoTransform.x; oy = APP.topoTransform.y;
+      } else if (e.touches.length === 2) {
+        dragging = false;
+        pinchDist = touchDist(e.touches[0], e.touches[1]);
+        pinchScale = APP.topoTransform.k;
+      }
+    }, { passive: true });
+    stage.addEventListener("touchmove", (e) => {
+      if (e.touches.length === 1 && dragging) {
+        e.preventDefault();
+        APP.topoTransform.x = ox + (e.touches[0].clientX - sx) * 1.4;
+        APP.topoTransform.y = oy + (e.touches[0].clientY - sy) * 1.4;
+        applyTopoTransform();
+      } else if (e.touches.length === 2 && pinchDist > 0) {
+        e.preventDefault();
+        const ratio = touchDist(e.touches[0], e.touches[1]) / pinchDist;
+        APP.topoTransform.k = Math.max(0.45, Math.min(2.4, pinchScale * ratio));
+        applyTopoTransform();
+      }
+    }, { passive: false });
+    stage.addEventListener("touchend", () => { dragging = false; pinchDist = 0; }, { passive: true });
+
+    $("#topo-zoom-in").addEventListener("click", () => { APP.topoTransform.k = Math.min(2.4, APP.topoTransform.k * 1.18); applyTopoTransform(); });
     $("#topo-zoom-out").addEventListener("click", () => { APP.topoTransform.k = Math.max(0.45, APP.topoTransform.k / 1.18); applyTopoTransform(); });
     $("#topo-fit").addEventListener("click", () => { APP.topoTransform = { x: 0, y: 0, k: 1 }; applyTopoTransform(); });
 
@@ -1244,10 +1550,30 @@
     }
 
     const style = getComputedStyle(document.documentElement);
-    const cardBg = style.getPropertyValue("--bg-card").trim();
-    const borderCol = style.getPropertyValue("--border-strong").trim();
+    const isDark = APP.theme === "dark";
+    const topoPal = getPalette().topo[isDark ? "dark" : "light"];
+    const rimCol = topoPal.rim;
+    const outerStroke = topoPal.outerStroke;
+    const selectStroke = topoPal.selectStroke;
     const txtPri = style.getPropertyValue("--text-primary").trim();
     const txtTer = style.getPropertyValue("--text-tertiary").trim();
+    const accentPri = style.getPropertyValue("--accent-primary").trim() || topoPal.online;
+
+    const defsSvg = `
+      <defs>
+        <linearGradient id="topo-node-glass" x1="0" y1="0" x2="0.6" y2="1">
+          <stop offset="0%" stop-color="${topoPal.nodeTop}" stop-opacity="${topoPal.nodeTopOp}"/>
+          <stop offset="100%" stop-color="${topoPal.nodeBot}" stop-opacity="${topoPal.nodeBotOp}"/>
+        </linearGradient>
+        <linearGradient id="topo-pill-glass" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${topoPal.pillTop}" stop-opacity="0.96"/>
+          <stop offset="100%" stop-color="${topoPal.pillBot}" stop-opacity="0.94"/>
+        </linearGradient>
+        <filter id="topo-shadow" x="-14%" y="-14%" width="128%" height="136%">
+          <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="${topoPal.shadow}" flood-opacity="${topoPal.shadowOp}"/>
+        </filter>
+      </defs>
+    `;
 
     // Build SVG markup (paths layer + floating edge-label layer so badges never hide behind nodes)
     let edgesSvg = "";
@@ -1276,62 +1602,78 @@
         curveOffset += goTop ? -145 : 145;
       }
 
-      const x1 = p1.x + (e.from === "__client__" ? 30 : 76);
-      const x2 = p2.x - (e.to === "__internet__" ? 30 : 76);
-      const cx = (x1 + x2) / 2;
-      const cy = (p1.y + p2.y) / 2 + curveOffset;
-      const pathD = `M ${x1} ${p1.y} Q ${cx} ${cy} ${x2} ${p2.y}`;
+      const x1 = p1.x + (e.from === "__client__" ? 32 : 76);
+      const x2 = p2.x - (e.to === "__internet__" ? 32 : 76);
+      let pathD = "";
+      let bx = 0, by = 0;
+      if (curveOffset === 0) {
+        // Classic enterprise horizontal cubic S-curve branch
+        const mx = (x1 + x2) / 2;
+        pathD = `M ${x1} ${p1.y} C ${mx} ${p1.y}, ${mx} ${p2.y}, ${x2} ${p2.y}`;
+        bx = mx;
+        by = (p1.y + p2.y) / 2;
+      } else {
+        // Smooth arced skip-column or multi-hop branch
+        const cx = (x1 + x2) / 2;
+        const cy = (p1.y + p2.y) / 2 + curveOffset;
+        pathD = `M ${x1} ${p1.y} Q ${cx} ${cy} ${x2} ${p2.y}`;
+        bx = 0.25 * x1 + 0.5 * cx + 0.25 * x2;
+        by = 0.25 * p1.y + 0.5 * cy + 0.25 * p2.y;
+      }
 
-      // True point on quadratic Bezier at t = 0.5
-      const bx = 0.25 * x1 + 0.5 * cx + 0.25 * x2;
-      const by = 0.25 * p1.y + 0.5 * cy + 0.25 * p2.y;
-
-      const col = e.type === "client" || e.type === "internet" ? "#94a3b8" : (HOP_COLORS[e.type] || "#006fff");
+      const neutralEdge = topoPal.neutralEdge;
+      const col = e.type === "client" || e.type === "internet" ? neutralEdge : hopColor(e.type, isDark);
       const isSelected = APP.topoSelected?.kind === "edge" && APP.topoSelected.id === ekey;
-      const sw = isSelected ? 3.8 : (e.type === "wg-tcp" ? 2.8 : 2.2);
+      const sw = isSelected ? 2.5 : (e.type === "wg-tcp" ? 1.9 : 1.65);
       const isDash = e.type === "direct-lan" || e.type === "direct";
 
       edgesSvg += `
         <g data-topo-click="edge" data-topo-id="${esc(ekey)}" style="cursor:pointer;">
           <path d="${pathD}" fill="none" stroke="transparent" stroke-width="18"/>
-          <path d="${pathD}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-opacity="${e.type === "client" || e.type === "internet" ? 0.35 : 0.24}"/>
-          <path d="${pathD}" fill="none" stroke="${col}" stroke-width="${sw}" class="${e.type === "client" || e.type === "internet" ? "" : "topo-edge-flow"}" ${isDash ? 'stroke-dasharray="5 6"' : ""}/>
+          <path d="${pathD}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-opacity="${e.type === "client" || e.type === "internet" ? 0.55 : 0.26}"/>
+          <path d="${pathD}" fill="none" stroke="${col}" stroke-width="${sw}" class="${e.type === "client" || e.type === "internet" ? "" : "topo-edge-flow"}" ${isDash ? 'stroke-dasharray="4 5"' : ""}/>
         </g>
       `;
       if (e.type !== "client" && e.type !== "internet") {
         const lbl = `${e.type === "wg-tcp" ? "WG·TCP" : e.type === "wg" ? "WG" : e.type === "direct-lan" ? "IX" : "直转"}${e.rtt >= 0 ? ` · ${e.rtt}ms` : ""}`;
-        const bw = Math.max(58, lbl.length * 7.2 + 16);
+        const bw = Math.max(62, lbl.length * 7.1 + 18);
         pillsSvg += `
-          <g data-topo-click="edge" data-topo-id="${esc(ekey)}" style="cursor:pointer;">
-            <rect x="${bx - bw / 2}" y="${by - 11}" width="${bw}" height="22" rx="11" fill="${cardBg}" stroke="${col}" stroke-width="${isSelected ? 2 : 1.2}"/>
-            <text x="${bx}" y="${by + 4}" text-anchor="middle" font-size="10.5" font-weight="700" fill="${col}" font-family="ui-monospace,monospace">${esc(lbl)}</text>
+          <g data-topo-click="edge" data-topo-id="${esc(ekey)}" style="cursor:pointer;" filter="url(#topo-shadow)">
+            <rect x="${bx - bw / 2}" y="${by - 11}" width="${bw}" height="22" rx="11" fill="url(#topo-pill-glass)" stroke="${isSelected ? selectStroke : col}" stroke-width="${isSelected ? 1.6 : 1.1}"/>
+            <text x="${bx}" y="${by + 3.8}" text-anchor="middle" font-size="10.5" font-weight="600" fill="${col}" font-family="ui-monospace,monospace">${esc(lbl)}</text>
           </g>
         `;
       }
     }
 
-    // Endpoints: Client & Internet
+    // Endpoints: Client & Internet (Enterprise Hardware Glyphs)
     let nodesSvg = `
-      <g transform="translate(${pos.__client__.x}, ${pos.__client__.y})">
-        <circle r="30" fill="${cardBg}" stroke="${borderCol}" stroke-width="1.5"/>
-        <text y="-2" text-anchor="middle" font-size="11.5" font-weight="700" fill="${txtPri}">Surge</text>
-        <text y="13" text-anchor="middle" font-size="9.5" fill="${txtTer}">客户端</text>
+      <g transform="translate(${pos.__client__.x}, ${pos.__client__.y})" filter="url(#topo-shadow)">
+        <circle r="32" fill="url(#topo-node-glass)" stroke="${outerStroke}" stroke-width="1.15"/>
+        <g transform="translate(-8,-20)" fill="none" stroke="${accentPri}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="2" width="12" height="9" rx="1.5"/><path d="M5 14h6"/>
+        </g>
+        <text y="6" text-anchor="middle" font-size="11" font-weight="620" fill="${txtPri}">客户端</text>
+        <text y="19" text-anchor="middle" font-size="9" fill="${txtTer}">Entry</text>
       </g>
-      <g transform="translate(${pos.__internet__.x}, ${pos.__internet__.y})">
-        <circle r="30" fill="${cardBg}" stroke="${borderCol}" stroke-width="1.5"/>
-        <text y="-2" text-anchor="middle" font-size="11.5" font-weight="700" fill="${txtPri}">Internet</text>
-        <text y="13" text-anchor="middle" font-size="9.5" fill="${txtTer}">目标网络</text>
+      <g transform="translate(${pos.__internet__.x}, ${pos.__internet__.y})" filter="url(#topo-shadow)">
+        <circle r="32" fill="url(#topo-node-glass)" stroke="${outerStroke}" stroke-width="1.15"/>
+        <g transform="translate(-8,-20)" fill="none" stroke="${accentPri}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="8" cy="8" r="6.5"/><path d="M1.8 8h12.4M8 1.5a9.5 9.5 0 0 1 0 13M8 1.5a9.5 9.5 0 0 0 0 13"/>
+        </g>
+        <text y="6" text-anchor="middle" font-size="11" font-weight="620" fill="${txtPri}">Internet</text>
+        <text y="19" text-anchor="middle" font-size="9" fill="${txtTer}">目标网络</text>
       </g>
     `;
 
-    // VPS Node Cards in SVG
+    // Enterprise Hardware Node Tiles in SVG
     for (const n of st.nodes) {
       const p = pos[n.name];
       if (!p) continue;
       const nt = latest.nodes?.[n.name] || { status: "offline" };
-      const dotCol = nt.status === "online" ? "#0fb872" : nt.status === "manual" ? "#e5930b" : "#e5484d";
+      const dotCol = nt.status === "online" ? topoPal.online : nt.status === "manual" ? topoPal.manual : topoPal.offline;
       const isSelected = APP.topoSelected?.kind === "node" && APP.topoSelected.id === n.name;
-      const strokeCol = isSelected ? "#006fff" : borderCol;
+      const strokeCol = isSelected ? selectStroke : outerStroke;
       const tags = [];
       if (n.exit_snell) tags.push(`Snell${n.snell_ver}`);
       if (n.exit_ss) tags.push("SS2022");
@@ -1341,19 +1683,24 @@
       const metaTxt = tags.length ? tags.join(" · ") : `${MODE_LABELS[n.mode]} · ${n.bb_ip}`;
 
       nodesSvg += `
-        <g transform="translate(${p.x - 76}, ${p.y - 42})" data-topo-click="node" data-topo-id="${esc(n.name)}" style="cursor:pointer;">
-          <rect width="152" height="84" rx="14" fill="${cardBg}" stroke="${strokeCol}" stroke-width="${isSelected ? 2.2 : 1.2}"/>
-          <circle cx="17" cy="22" r="4.5" fill="${dotCol}"/>
-          <text x="28" y="26" font-size="13.5" font-weight="700" fill="${txtPri}">${esc(n.name)}</text>
-          <text x="139" y="25" text-anchor="end" font-size="10.5" fill="${txtTer}" font-family="ui-monospace,monospace">#${n.id}</text>
-          <text x="14" y="47" font-size="11" fill="${txtTer}" font-family="ui-monospace,monospace">${esc(subTxt.slice(0, 19))}</text>
-          <text x="14" y="68" font-size="10.5" font-weight="600" fill="${tags.length ? "#006fff" : txtTer}">${esc(metaTxt.slice(0, 22))}</text>
+        <g transform="translate(${p.x - 76}, ${p.y - 42})" data-topo-click="node" data-topo-id="${esc(n.name)}" style="cursor:pointer;" filter="url(#topo-shadow)">
+          <rect width="152" height="84" rx="10" fill="url(#topo-node-glass)" stroke="${strokeCol}" stroke-width="${isSelected ? 1.85 : 1.1}"/>
+          <rect x="0.7" y="12" width="3.2" height="60" rx="1.6" fill="${dotCol}"/>
+          <g transform="translate(14,15)" fill="none" stroke="${txtTer}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="0.5" y="1" width="13" height="5" rx="1"/><rect x="0.5" y="8" width="13" height="5" rx="1"/>
+            <circle cx="3.2" cy="3.5" r="0.7" fill="${dotCol}" stroke="none"/><circle cx="3.2" cy="10.5" r="0.7" fill="${dotCol}" stroke="none"/>
+          </g>
+          <text x="34" y="26" font-size="13.5" font-weight="640" fill="${txtPri}">${esc(n.name)}</text>
+          <text x="140" y="25" text-anchor="end" font-size="10.5" fill="${txtTer}" font-family="ui-monospace,monospace">#${n.id}</text>
+          <line x1="14" y1="35" x2="140" y2="35" stroke="${outerStroke}" stroke-opacity="0.45" stroke-width="0.8"/>
+          <text x="14" y="51" font-size="11" fill="${txtTer}" font-family="ui-monospace,monospace">${esc(subTxt.slice(0, 19))}</text>
+          <text x="14" y="70" font-size="10.5" font-weight="580" fill="${tags.length ? accentPri : txtTer}">${esc(metaTxt.slice(0, 22))}</text>
         </g>
       `;
     }
 
     svg.setAttribute("viewBox", "0 0 1000 520");
-    svg.innerHTML = `<g id="topo-viewport">${edgesSvg}${nodesSvg}${pillsSvg}</g>`;
+    svg.innerHTML = `${defsSvg}<g id="topo-viewport">${edgesSvg}${nodesSvg}${pillsSvg}</g>`;
     applyTopoTransform();
 
     $$("[data-topo-click]", svg).forEach((el) => {
@@ -1479,7 +1826,7 @@
                     : `<span class="pill red">未部署</span>`;
                 return `
                   <tr>
-                    <td>
+                    <td data-mobile="head">
                       <div style="display:flex;align-items:center;gap:8px;">
                         <span class="dot ${online ? "green pulse" : (n.mode === "manual" ? "amber" : "red")}"></span>
                         <div>
@@ -1488,21 +1835,25 @@
                         </div>
                       </div>
                     </td>
-                    <td>
-                      <span class="pill neutral">${MODE_LABELS[n.mode] || n.mode}</span>
-                      ${n.relay_via ? `<div class="muted" style="font-size:11px;margin-top:2px;">中继→${esc(n.relay_via)}</div>` : ""}
-                      ${n.ssh_jump ? `<div class="muted" style="font-size:11px;margin-top:2px;">跳板↗${esc(n.ssh_jump)}</div>` : ""}
+                    <td data-label="管理方式">
+                      <div>
+                        <span class="pill neutral">${MODE_LABELS[n.mode] || n.mode}</span>
+                        ${n.relay_via ? `<div class="muted" style="font-size:11px;margin-top:2px;">中继→${esc(n.relay_via)}</div>` : ""}
+                        ${n.ssh_jump ? `<div class="muted" style="font-size:11px;margin-top:2px;">跳板↗${esc(n.ssh_jump)}</div>` : ""}
+                      </div>
                     </td>
-                    <td class="mono" style="font-size:12px;">
-                      <div>${n.pub ? esc(n.pub) : `<span class="muted">无公网入口</span>`}</div>
-                      ${n.lan ? `<div style="color:var(--accent-amber);">IX: ${esc(n.lan)}</div>` : ""}
+                    <td data-label="公网 / IX 入口" class="mono" style="font-size:12px;">
+                      <div>
+                        <div>${n.pub ? esc(n.pub) : `<span class="muted">无公网入口</span>`}</div>
+                        ${n.lan ? `<div style="color:var(--accent-amber);">IX: ${esc(n.lan)}</div>` : ""}
+                      </div>
                     </td>
-                    <td class="mono" style="font-size:12px;">
-                      ${n.wg ? `<span class="pill green">WG :${esc(n.wg_port)}</span> ${n.wg_tcp ? `<span class="pill violet">TCP :${esc(n.wg_tcp_port)}</span>` : ""}` : `<span class="muted">直转模式</span>`}
+                    <td data-label="骨干隧道" class="mono" style="font-size:12px;">
+                      <div>${n.wg ? `<span class="pill green">WG :${esc(n.wg_port)}</span> ${n.wg_tcp ? `<span class="pill violet">TCP :${esc(n.wg_tcp_port)}</span>` : ""}` : `<span class="muted">直转模式</span>`}</div>
                     </td>
-                    <td><div style="display:flex;flex-wrap:wrap;gap:4px;">${exits.join("") || `<span class="muted">-</span>`}</div></td>
-                    <td>${syncBadge}</td>
-                    <td style="text-align:right;white-space:nowrap;">
+                    <td data-label="落地协议"><div style="display:flex;flex-wrap:wrap;gap:4px;justify-content:flex-end;">${exits.join("") || `<span class="muted">-</span>`}</div></td>
+                    <td data-label="同步状态">${syncBadge}</td>
+                    <td data-mobile="actions" style="text-align:right;white-space:nowrap;">
                       ${(n.mode === "agent" || n.mode === "manual") ? `<button class="btn btn-sm" data-node-cmd="${esc(n.name)}">接入命令</button> ` : ""}
                       <button class="btn btn-sm" data-node-edit="${esc(n.name)}">编辑</button>
                       <button class="btn btn-danger btn-sm" data-node-del="${esc(n.name)}">删除</button>
@@ -1807,22 +2158,24 @@
 
                 return `
                   <tr>
-                    <td>
-                      <strong>${esc(c.label)}</strong> <span class="muted mono" style="font-size:11.5px;">(${esc(c.name)})</span>
-                      <div class="mono muted" style="font-size:11.5px;">${esc(c.effective_host)}:${esc(c.effective_port)} · ${esc(c.proto)}</div>
+                    <td data-mobile="head">
+                      <div>
+                        <strong>${esc(c.label)}</strong> <span class="muted mono" style="font-size:11.5px;">(${esc(c.name)})</span>
+                        <div class="mono muted" style="font-size:11.5px;">${esc(c.effective_host)}:${esc(c.effective_port)} · ${esc(c.proto)}</div>
+                      </div>
                     </td>
-                    <td><span class="pill ${svcColor}">${esc(c.svc_label)}</span></td>
-                    <td>${ribbon}</td>
-                    <td class="num">
-                      <div style="color:var(--accent-emerald);font-weight:600;">↓ ${fmtBps(ct.dn_bps)}</div>
-                      <div style="color:var(--accent-blue);font-size:11.5px;">↑ ${fmtBps(ct.up_bps)}</div>
+                    <td data-label="协议"><span class="pill ${svcColor}">${esc(c.svc_label)}</span></td>
+                    <td data-label="转发通路" data-mobile="full">${ribbon}</td>
+                    <td data-label="实时速率" class="num">
+                      <div style="color:var(--chart-rx);font-weight:600;">↓ ${fmtBps(ct.dn_bps)}</div>
+                      <div style="color:var(--chart-tx);font-size:11.5px;">↑ ${fmtBps(ct.up_bps)}</div>
                     </td>
-                    <td>
+                    <td data-label="设备 / 客户端">
                       ${(c.svc === "wg" || c.svc === "wgtcp")
                         ? `<button class="btn btn-sm" data-chain-clients="${esc(c.name)}">${c.clients.length} 台设备 · 管理</button>`
                         : `<span class="muted">共享凭据</span>`}
                     </td>
-                    <td style="text-align:right;white-space:nowrap;">
+                    <td data-mobile="actions" style="text-align:right;white-space:nowrap;">
                       <button class="btn btn-sm" data-chain-edit="${esc(c.name)}">编辑</button>
                       <button class="btn btn-danger btn-sm" data-chain-del="${esc(c.name)}">删除</button>
                     </td>
@@ -2131,16 +2484,18 @@
                 const pLbl = fw.proto === "both" ? "TCP+UDP" : fw.proto.toUpperCase();
                 return `
                   <tr>
-                    <td class="mono"><strong>${esc(fw.node)}</strong> :${esc(fw.listen_port)}</td>
-                    <td><span class="pill blue">${esc(pLbl)}</span></td>
-                    <td class="mono">${esc(fw.target_host)}:${esc(fw.target_port)}</td>
-                    <td class="num">
-                      <span style="color:var(--accent-emerald);font-weight:600;">↓ ${fmtBps(t.dn_bps)}</span>
-                      <span class="muted" style="margin:0 5px;">/</span>
-                      <span style="color:var(--accent-blue);">↑ ${fmtBps(t.up_bps)}</span>
+                    <td data-mobile="head" class="mono"><div><strong>${esc(fw.node)}</strong> :${esc(fw.listen_port)}</div></td>
+                    <td data-label="协议"><span class="pill blue">${esc(pLbl)}</span></td>
+                    <td data-label="转发目标" class="mono">${esc(fw.target_host)}:${esc(fw.target_port)}</td>
+                    <td data-label="实时速率" class="num">
+                      <span>
+                        <span style="color:var(--chart-rx);font-weight:600;">↓ ${fmtBps(t.dn_bps)}</span>
+                        <span class="muted" style="margin:0 5px;">/</span>
+                        <span style="color:var(--chart-tx);">↑ ${fmtBps(t.up_bps)}</span>
+                      </span>
                     </td>
-                    <td class="num">↑ ${fmtBytes(t.up_bytes)} · ↓ ${fmtBytes(t.dn_bytes)}</td>
-                    <td style="text-align:right;">
+                    <td data-label="累计流量" class="num">↑ ${fmtBytes(t.up_bytes)} · ↓ ${fmtBytes(t.dn_bytes)}</td>
+                    <td data-mobile="actions" style="text-align:right;">
                       <button class="btn btn-danger btn-sm" data-fwd-del="${esc(fw.node)}|${esc(fw.listen_port)}">删除</button>
                     </td>
                   </tr>
@@ -2459,11 +2814,11 @@
                     : `<span class="pill red">从未部署</span>`;
                 return `
                   <tr>
-                    <td><strong>${esc(n.name)}</strong> <span class="mono muted">${esc(n.pub || n.lan || "")}</span></td>
-                    <td><span class="pill neutral">${MODE_LABELS[n.mode]}</span></td>
-                    <td>${badge}</td>
-                    <td class="num">${n.fw_count} 条规则</td>
-                    <td style="text-align:right;">
+                    <td data-mobile="head"><div><strong>${esc(n.name)}</strong> <span class="mono muted">${esc(n.pub || n.lan || "")}</span></div></td>
+                    <td data-label="管理模式"><span class="pill neutral">${MODE_LABELS[n.mode]}</span></td>
+                    <td data-label="同步状态">${badge}</td>
+                    <td data-label="入站端口" class="num">${n.fw_count} 条规则</td>
+                    <td data-mobile="actions" style="text-align:right;">
                       <button class="btn btn-sm" data-dep-one="${esc(n.name)}">仅同步此节点</button>
                     </td>
                   </tr>
@@ -2598,14 +2953,14 @@
                 const b = latest.nodes?.[n.name]?.bbr || {};
                 return `
                   <tr>
-                    <td><strong>${esc(n.name)}</strong></td>
-                    <td class="mono" style="font-size:12px;">${esc(b.kernel || "-")}</td>
-                    <td><span class="pill ${b.ver === "bbr3" ? "violet" : b.ver ? "green" : "neutral"} mono">${esc(b.ver || "-")}</span></td>
-                    <td><span class="pill blue mono">${esc(b.cca || "-")}</span></td>
-                    <td><span class="pill cyan mono">${esc(b.qdisc || "-")}</span></td>
-                    <td><span class="pill neutral">${esc(n.bbr_profile || b.profile || "未调优")}</span></td>
-                    <td class="num muted">${b.cpus ? `${b.cpus}C · ${Math.round((b.mem_mb || 0) / 1024 * 10) / 10} GB` : "-"}</td>
-                    <td style="text-align:right;"><button class="btn btn-sm" data-bbr-rb="${esc(n.name)}">回滚</button></td>
+                    <td data-mobile="head"><strong>${esc(n.name)}</strong></td>
+                    <td data-label="内核版本" class="mono" style="font-size:12px;">${esc(b.kernel || "-")}</td>
+                    <td data-label="BBR 版本"><span class="pill ${b.ver === "bbr3" ? "violet" : b.ver ? "green" : "neutral"} mono">${esc(b.ver || "-")}</span></td>
+                    <td data-label="拥塞算法"><span class="pill blue mono">${esc(b.cca || "-")}</span></td>
+                    <td data-label="实时队列"><span class="pill cyan mono">${esc(b.qdisc || "-")}</span></td>
+                    <td data-label="已应用方案"><span class="pill neutral">${esc(n.bbr_profile || b.profile || "未调优")}</span></td>
+                    <td data-label="硬件规格" class="num muted">${b.cpus ? `${b.cpus}C · ${Math.round((b.mem_mb || 0) / 1024 * 10) / 10} GB` : "-"}</td>
+                    <td data-mobile="actions" style="text-align:right;"><button class="btn btn-sm" data-bbr-rb="${esc(n.name)}">回滚</button></td>
                   </tr>
                 `;
               }).join("")}
@@ -2706,7 +3061,58 @@
   // ========================================================================
   function renderSettings() {
     const st = APP.state;
+    const activePal = getPalette();
+    const proxyNames = { caddy: "Caddy 自动 HTTPS", nginx: "本机 Nginx 反代", external: "外部反向代理" };
+    const proxyTxt = APP.domain
+      ? `<span class="pill green">https://${esc(APP.domain)}</span>${APP.proxyMode ? ` <span class="pill neutral">${esc(proxyNames[APP.proxyMode] || APP.proxyMode)}</span>` : ""}`
+      : (APP.tls ? '<span class="pill green">HTTPS TLS 1.2+</span>' : '<span class="pill blue">本地演示 / 回环模式</span>');
+
+    const themeCards = PALETTE_ORDER.map((id) => {
+      const p = PALETTES[id];
+      const active = APP.palette === id;
+      return `
+        <button type="button" class="theme-card${active ? " active" : ""}" data-palette-pick="${esc(id)}" aria-pressed="${active}">
+          <div class="theme-preview">
+            <div class="theme-preview-half">
+              ${p.lightSwatches.map((hex) => `<span style="background:${hex};"></span>`).join("")}
+              <em class="theme-preview-tag light">浅色</em>
+            </div>
+            <div class="theme-preview-half">
+              ${p.darkSwatches.map((hex) => `<span style="background:${hex};"></span>`).join("")}
+              <em class="theme-preview-tag dark">深色</em>
+            </div>
+          </div>
+          <div class="theme-card-head">
+            <div class="theme-card-title">
+              <span>${esc(p.name)}</span>
+              <span class="theme-card-en">${esc(p.en)}</span>
+              ${p.isDefault ? `<span class="pill blue">默认</span>` : ""}
+            </div>
+            <span class="theme-check" aria-hidden="true">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+            </span>
+          </div>
+          <p class="theme-card-desc">${esc(p.desc)}</p>
+        </button>
+      `;
+    }).join("");
+
     $("#view-root").innerHTML = `
+      <div class="card" style="margin-bottom:16px;">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">外观与主题 <span class="card-sub">每套主题均包含独立浅色与深色模式，实时生效</span></h2>
+          </div>
+          <div class="segmented" id="set-mode-seg">
+            <button type="button" data-mode="light" class="${APP.theme === "light" ? "active" : ""}">浅色模式</button>
+            <button type="button" data-mode="dark" class="${APP.theme === "dark" ? "active" : ""}">深色模式</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="theme-grid">${themeCards}</div>
+        </div>
+      </div>
+
       <div class="grid grid-2">
         <div class="card">
           <div class="card-head"><h2 class="card-title">控制台安全与访问信息</h2></div>
@@ -2714,13 +3120,12 @@
             <div class="kv-list" style="margin-top:0;">
               <div class="kv-row"><span class="k">控制端主机</span><span class="v mono">${esc(st.hostname)}</span></div>
               <div class="kv-row"><span class="k">系统版本</span><span class="v mono">v${esc(st.version)}</span></div>
-              <div class="kv-row"><span class="k">传输保护</span><span class="v">${APP.tls ? '<span class="pill green">HTTPS TLS 1.2+</span>' : '<span class="pill blue">本地环回 / SSH 隧道</span>'}</span></div>
+              <div class="kv-row"><span class="k">访问方式</span><span class="v">${proxyTxt}</span></div>
               <div class="kv-row"><span class="k">被控端接入服务</span><span class="v mono">${st.server.enabled ? `${esc(st.server.host)}:${esc(st.server.port)}` : "未启用"}</span></div>
-              <div class="kv-row"><span class="k">当前界面外观</span><span class="v">${APP.theme === "dark" ? "UniFi Pro 深色" : "Surge macOS 浅色"}</span></div>
+              <div class="kv-row"><span class="k">当前主题与外观</span><span class="v">${esc(activePal.name)} · ${APP.theme === "dark" ? "深色模式" : "浅色模式"}</span></div>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:18px;">
               <a class="btn btn-primary" href="/api/backup" download>下载拓扑数据备份 (.tar.gz)</a>
-              <button class="btn" id="set-toggle-theme">切换浅色 / 深色模式</button>
               <button class="btn btn-danger" id="set-logout">退出登录</button>
             </div>
           </div>
@@ -2740,9 +3145,17 @@
       </div>
     `;
 
-    $("#set-toggle-theme").addEventListener("click", () => {
-      applyTheme(APP.theme === "dark" ? "light" : "dark");
-      renderSettings();
+    $$("[data-palette-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.palettePick;
+        if (pid !== APP.palette) applyPalette(pid, true, true);
+      });
+    });
+    $$("#set-mode-seg button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.mode;
+        if (mode !== APP.theme) applyTheme(mode);
+      });
     });
     $("#set-logout").addEventListener("click", async () => {
       try { await api("POST", "/api/auth/logout", {}); } catch { /* ignore */ }
@@ -2765,16 +3178,30 @@
   //  Bootstrap
   // ========================================================================
   async function boot() {
+    applyPalette(APP.palette, false, false);
     applyTheme(APP.theme);
 
-    // Navigation
+    // Navigation (Desktop Sidebar + Mobile Bottom Tab Bar + Mobile Drawer)
     $$(".nav-item").forEach((btn) => btn.addEventListener("click", () => navigate(btn.dataset.route)));
+    $$("#mobile-tabbar .tab-item").forEach((btn) => btn.addEventListener("click", () => {
+      const t = btn.dataset.tab;
+      if (t === "__more__") openMobileMenu();
+      else navigate(t);
+    }));
+    $("#btn-mobile-menu")?.addEventListener("click", openMobileMenu);
+    $("#btn-sidebar-close")?.addEventListener("click", closeMobileMenu);
+    $("#sidebar-backdrop")?.addEventListener("click", closeMobileMenu);
     $("#btn-theme").addEventListener("click", () => applyTheme(APP.theme === "dark" ? "light" : "dark"));
     $("#btn-refresh").addEventListener("click", () => { refreshAll(true); toast("已刷新实时数据", "info"); });
     $("#topbar-dirty").addEventListener("click", () => { navigate("deploy"); runJob("deploy", {}); });
     $("#drawer-close").addEventListener("click", closeDrawer);
     $("#drawer-backdrop").addEventListener("click", closeDrawer);
-    window.addEventListener("keydown", (e) => { if (e.key === "Escape" && APP.drawerOpen) closeDrawer(); });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (APP.drawerOpen) closeDrawer();
+        if (APP.mobileMenuOpen) closeMobileMenu();
+      }
+    });
     window.addEventListener("resize", () => { if (APP.route === "dashboard") drawTrafficChart(); });
 
     // Login form
@@ -2801,6 +3228,8 @@
       APP.version = me.version || APP.version;
       APP.demo = !!me.demo;
       APP.tls = !!me.tls;
+      APP.domain = me.domain || "";
+      APP.proxyMode = me.proxy_mode || "";
       if (me.authenticated) {
         APP.csrf = me.csrf || "";
         showApp();

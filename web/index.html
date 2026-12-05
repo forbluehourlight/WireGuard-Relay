@@ -1,8 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-palette="unifi">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="WG-Relay" />
+  <meta name="theme-color" content="#F4F5F6" id="meta-theme-color" />
   <title>WireGuard-Relay · 控制面板</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -22,7 +26,7 @@
       </div>
 
       <div id="login-demo-hint" class="login-hint hidden">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M12 16v-4.5M12 8h.01"/></svg>
         <span>当前为演示模式，登录密码为 <strong class="mono">demo</strong></span>
       </div>
 
@@ -31,24 +35,27 @@
       <form id="login-form" autocomplete="off">
         <div class="field">
           <label for="login-password">控制台访问密码</label>
-          <input id="login-password" type="password" placeholder="请输入管理密码" required autofocus />
+          <input id="login-password" type="password" placeholder="请输入管理密码" autocomplete="current-password" required autofocus />
         </div>
-        <button id="login-submit" type="submit" class="btn btn-primary" style="width:100%;height:40px;font-size:13.5px;margin-top:4px;">
+        <button id="login-submit" type="submit" class="btn btn-primary" style="width:100%;height:42px;font-size:14px;margin-top:4px;">
           解锁控制台
         </button>
       </form>
 
       <div class="login-footer">
-        <span id="login-ver">v1.6.0</span>
-        <span id="login-tls">安全本地通道</span>
+        <span id="login-ver">v1.6.1</span>
+        <span id="login-tls">HTTPS 反向代理保护</span>
       </div>
     </div>
   </div>
 
   <!-- Main Control Panel -->
   <div id="app-shell" class="app-shell hidden">
-    <!-- Left Sidebar (Surge macOS Style) -->
-    <aside class="sidebar">
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+
+    <!-- Left Sidebar (Desktop Fixed Rail / Mobile Slide-Out Menu) -->
+    <aside class="sidebar" id="sidebar">
       <div class="sidebar-header">
         <div class="brand-mark sm">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -60,56 +67,59 @@
           <strong class="truncate">WG-Relay</strong>
           <span class="truncate">Network Console</span>
         </div>
+        <button class="btn btn-ghost btn-icon mobile-only" id="btn-sidebar-close" style="margin-left:auto;" title="关闭菜单">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
 
       <nav class="sidebar-nav" id="sidebar-nav">
         <div class="nav-section">监控与视图</div>
         <button class="nav-item active" data-route="dashboard">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 12l3.8-3.8"/><path d="M7.5 16.5a6.5 6.5 0 0 1 9 0"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/></svg>
           <span>实时概览</span>
         </button>
         <button class="nav-item" data-route="topology">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 11l9-4M7.5 13l9 4"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="4.5" rx="1.2"/><rect x="3" y="16.5" width="5.5" height="4.5" rx="1.2"/><rect x="15.5" y="16.5" width="5.5" height="4.5" rx="1.2"/><path d="M12 7.5v4.5M5.75 16.5V12h12.5v4.5"/></svg>
           <span>网络拓扑</span>
         </button>
 
         <div class="nav-section">组网与转发</div>
         <button class="nav-item" data-route="nodes">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="20" height="6" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/><circle cx="6" cy="7" r="1"/><circle cx="6" cy="17" r="1"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6.5" rx="1.5"/><rect x="3" y="13.5" width="18" height="6.5" rx="1.5"/><circle cx="6.75" cy="7.25" r="0.9" fill="currentColor" stroke="none"/><circle cx="6.75" cy="16.75" r="0.9" fill="currentColor" stroke="none"/><path d="M13.5 7.25h4M13.5 16.75h4"/></svg>
           <span>节点管理</span>
           <span class="nav-badge num" id="badge-nodes">0</span>
         </button>
         <button class="nav-item" data-route="chains">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.2"/><circle cx="19" cy="6.5" r="2.2"/><circle cx="19" cy="17.5" r="2.2"/><path d="M7.2 11.2L16.8 7.3M7.2 12.8l9.6 3.9"/></svg>
           <span>链路编排</span>
           <span class="nav-badge num" id="badge-chains">0</span>
         </button>
         <button class="nav-item" data-route="forwards">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M17 2l4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h15m0 0l-3.2-3.2M19 8l-3.2 3.2"/><path d="M20 16H5m0 0l3.2-3.2M5 16l3.2 3.2"/></svg>
           <span>端口转发</span>
           <span class="nav-badge num" id="badge-forwards">0</span>
         </button>
         <button class="nav-item" data-route="exports">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1.2"/><rect x="14" y="3.5" width="6.5" height="6.5" rx="1.2"/><rect x="3.5" y="14" width="6.5" height="6.5" rx="1.2"/><path d="M14 14h2.5v2.5H14zM18.5 14H20.5v2.5M14 18.5h2.5V20.5M18 18h2.5v2.5H18z"/></svg>
           <span>客户端导出</span>
         </button>
 
         <div class="nav-section">运维与优化</div>
         <button class="nav-item" data-route="deploy">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 3v5.8c0 4.7-3.2 8.2-7.5 9.4-4.3-1.2-7.5-4.7-7.5-9.4V6L12 3z"/><path d="M9 12.2l2 2.1 4.2-4.3"/></svg>
           <span>部署与防火墙</span>
           <span class="nav-badge warn hidden" id="badge-dirty">待同步</span>
         </button>
         <button class="nav-item" data-route="diagnostics">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M6 12h2.8l2-4 2.4 8 2-4H18"/></svg>
           <span>链路实测诊断</span>
         </button>
         <button class="nav-item" data-route="bbr">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 17.5A9 9 0 1 1 19.5 17.5"/><path d="M12 13l4.2-4.2"/><circle cx="12" cy="13" r="1.4"/><path d="M7.5 17.5h9"/></svg>
           <span>BBR 智能调优</span>
         </button>
         <button class="nav-item" data-route="settings">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 3.2v2.1M12 18.7v2.1M4.4 7.6l1.8 1.05M17.8 15.35l1.8 1.05M4.4 16.4l1.8-1.05M17.8 8.65l1.8-1.05"/><circle cx="12" cy="12" r="6.8" stroke-dasharray="3.5 3.6"/></svg>
           <span>系统与安全</span>
         </button>
       </nav>
@@ -119,11 +129,11 @@
           <span class="dot green pulse"></span>
           <div class="meta">
             <span class="host truncate" id="ctl-host">controller</span>
-            <span class="ver num" id="ctl-ver">v1.6.0</span>
+            <span class="ver num" id="ctl-ver">v1.6.1</span>
           </div>
         </div>
         <button class="btn btn-ghost btn-icon" id="btn-theme" title="切换浅色 / 深色主题">
-          <svg id="theme-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg id="theme-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         </button>
       </div>
     </aside>
@@ -132,43 +142,72 @@
     <div class="main-col">
       <header class="topbar">
         <div class="topbar-left">
-          <h1 class="page-title" id="page-title">实时概览</h1>
-          <span id="demo-chip" class="demo-chip hidden">DEMO 演示</span>
+          <button class="btn btn-ghost btn-icon mobile-only" id="btn-mobile-menu" title="打开导航菜单" aria-label="打开菜单">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><line x1="3.5" y1="6.5" x2="20.5" y2="6.5"/><line x1="3.5" y1="12" x2="20.5" y2="12"/><line x1="3.5" y1="17.5" x2="20.5" y2="17.5"/></svg>
+          </button>
+          <h1 class="page-title truncate" id="page-title">实时概览</h1>
+          <span id="demo-chip" class="demo-chip hidden">DEMO</span>
         </div>
 
         <div class="topbar-right">
           <button id="topbar-dirty" class="dirty-pill hidden" title="点击立即同步全部改动到服务器">
             <span class="dot amber"></span>
-            <span>有改动待同步 · 立即部署</span>
+            <span class="dirty-label">待同步 · 部署</span>
           </button>
 
           <div class="live-meter num" title="当前全网聚合实时速率">
-            <span class="dot green pulse"></span>
+            <span class="dot green pulse desktop-only"></span>
             <span class="live-meter-item up">↑ <span id="top-up">0 bps</span></span>
             <span class="live-sep"></span>
             <span class="live-meter-item dn">↓ <span id="top-dn">0 bps</span></span>
           </div>
 
           <button class="btn btn-sm" id="btn-refresh" title="立即刷新状态">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-            <span>刷新</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 4 22 10 16 10"/><path d="M19.8 14.8a8.5 8.5 0 1 1-2.1-8.8L22 10"/></svg>
+            <span class="desktop-only">刷新</span>
           </button>
         </div>
       </header>
 
-      <main class="viewport">
+      <main class="viewport" id="viewport">
         <div id="view-root" class="view-wrap"></div>
       </main>
+
+      <!-- iOS / Mobile Frosted Bottom Tab Bar -->
+      <nav class="mobile-tabbar" id="mobile-tabbar" aria-label="底部导航">
+        <button class="tab-item active" data-tab="dashboard">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 12l3.8-3.8"/><path d="M7.5 16.5a6.5 6.5 0 0 1 9 0"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/></svg>
+          <span>概览</span>
+        </button>
+        <button class="tab-item" data-tab="topology">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="4.5" rx="1.2"/><rect x="3" y="16.5" width="5.5" height="4.5" rx="1.2"/><rect x="15.5" y="16.5" width="5.5" height="4.5" rx="1.2"/><path d="M12 7.5v4.5M5.75 16.5V12h12.5v4.5"/></svg>
+          <span>拓扑</span>
+        </button>
+        <button class="tab-item" data-tab="nodes">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6.5" rx="1.5"/><rect x="3" y="13.5" width="18" height="6.5" rx="1.5"/><circle cx="6.75" cy="7.25" r="0.9" fill="currentColor" stroke="none"/><circle cx="6.75" cy="16.75" r="0.9" fill="currentColor" stroke="none"/><path d="M13.5 7.25h4M13.5 16.75h4"/></svg>
+          <span>节点</span>
+        </button>
+        <button class="tab-item" data-tab="chains">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.2"/><circle cx="19" cy="6.5" r="2.2"/><circle cx="19" cy="17.5" r="2.2"/><path d="M7.2 11.2L16.8 7.3M7.2 12.8l9.6 3.9"/></svg>
+          <span>链路</span>
+        </button>
+        <button class="tab-item" data-tab="__more__">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg>
+          <span>更多</span>
+          <i class="tab-dot hidden" id="tab-dirty-dot"></i>
+        </button>
+      </nav>
     </div>
   </div>
 
-  <!-- Slide-Over Drawer -->
+  <!-- Slide-Over Drawer (Desktop) / Bottom Sheet (iOS Mobile) -->
   <div id="drawer-backdrop" class="backdrop"></div>
   <aside id="drawer" class="drawer" aria-hidden="true">
+    <div class="sheet-grabber mobile-only"><span></span></div>
     <div class="drawer-head">
       <h3 id="drawer-title">编辑</h3>
       <button class="btn btn-ghost btn-icon" id="drawer-close" title="关闭">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
       </button>
     </div>
     <div class="drawer-body" id="drawer-body"></div>

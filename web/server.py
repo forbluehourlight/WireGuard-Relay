@@ -4,10 +4,11 @@ WireGuard-Relay (wgr) Web Control Panel Server
 Pure Python 3 standard library — zero external dependencies.
 
 Security model:
-- Default bind: 127.0.0.1:37830 (access via SSH tunnel with zero public exposure)
-- Optional TLS (HTTPS) when exposed remotely
+- Mandatory local loopback bind (127.0.0.1:<port>) behind an HTTPS domain reverse proxy
+- Strict Host-header domain enforcement (--domain) blocks raw-IP/scanner probing
+- Real-IP extraction from trusted local reverse proxy (CF-Connecting-IP / X-Real-IP / X-Forwarded-For)
 - PBKDF2-HMAC-SHA256 password verification + per-IP brute-force lockout
-- HttpOnly / SameSite=Strict HMAC-signed session cookies + X-WGR-CSRF header check
+- HttpOnly / SameSite=Strict / Secure HMAC-signed session cookies + X-WGR-CSRF header check
 - Strict input validation + subprocess(shell=False) everywhere
 """
 
@@ -42,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 BB_NET = "10.66.0"
 CL_NET = "10.77"
 PHANTUN_VER = "v0.8.1"
@@ -2740,6 +2741,9 @@ class WgrHTTPServer(ThreadingHTTPServer):
         auth: AuthManager,
         web_dir: Path,
         is_tls: bool = False,
+        domain: str = "",
+        proxy_mode: str = "",
+        trust_proxy: bool = False,
     ):
         self.store = store
         self.telemetry = telemetry
@@ -2747,6 +2751,9 @@ class WgrHTTPServer(ThreadingHTTPServer):
         self.auth = auth
         self.web_dir = web_dir.resolve()
         self.is_tls = is_tls
+        self.domain = domain.strip().lower().rstrip(".")
+        self.proxy_mode = proxy_mode.strip().lower()
+        self.trust_proxy = trust_proxy
         super().__init__(addr, WgrRequestHandler)
 
 
@@ -2758,7 +2765,42 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
         return  # Keep systemd journal clean
 
     def _client_ip(self) -> str:
-        return self.client_address[0] if self.client_address else "unknown"
+        peer = self.client_address[0] if self.client_address else "unknown"
+        if self.server.trust_proxy and peer in ("127.0.0.1", "::1"):
+            for hdr in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
+                val = (self.headers.get(hdr) or "").strip()
+                if val:
+                    first = val.split(",")[0].strip()
+                    if first:
+                        return first
+        return peer
+
+    def _is_https_request(self) -> bool:
+        if self.server.is_tls:
+            return True
+        if self.server.trust_proxy:
+            proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            if proto == "https":
+                return True
+        return False
+
+    def _check_domain_host(self, path: str) -> bool:
+        """Enforce reverse-proxy domain Host header; allow local loopback /api/health probe."""
+        expected = self.server.domain
+        if not expected:
+            return True
+        peer = self.client_address[0] if self.client_address else ""
+        if path == "/api/health" and peer in ("127.0.0.1", "::1"):
+            return True
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        host_only = raw_host.split(":", 1)[0].rstrip(".")
+        if host_only != expected:
+            self._send_json(
+                HTTPStatus.MISDIRECTED_REQUEST,
+                {"error": "仅允许通过已绑定的反向代理域名访问此控制面板"},
+            )
+            return False
+        return True
 
     def _send_security_headers(self, is_api: bool = False) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -2772,11 +2814,37 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
         if is_api:
             self.send_header("Cache-Control", "no-store, max-age=0")
 
+    def parse_request(self) -> bool:
+        self._body_consumed = False
+        return super().parse_request()
+
+    def _drain_body(self) -> None:
+        if getattr(self, "_body_consumed", False):
+            return
+        self._body_consumed = True
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self.close_connection = True
+            return
+        if length <= 0:
+            return
+        if length > 256 * 1024:
+            self.close_connection = True
+            return
+        try:
+            self.rfile.read(length)
+        except Exception:
+            self.close_connection = True
+
     def _send_json(self, status: int, data: Any, extra_headers: dict[str, str] | None = None) -> None:
+        self._drain_body()
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self._send_security_headers(is_api=True)
         if extra_headers:
             for k, v in extra_headers.items():
@@ -2785,8 +2853,10 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json(self) -> dict[str, Any]:
+        self._body_consumed = True
         length = int(self.headers.get("Content-Length") or "0")
         if length > 256 * 1024:
+            self.close_connection = True
             raise ValueError("请求体过大")
         raw = self.rfile.read(length) if length > 0 else b"{}"
         if not raw.strip():
@@ -2849,6 +2919,9 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
+        if not self._check_domain_host(path):
+            return
+
         if not path.startswith("/api/"):
             self._serve_static(path)
             return
@@ -2864,7 +2937,9 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
                 "csrf": csrf or "",
                 "demo": self.server.store.demo,
                 "version": VERSION,
-                "tls": self.server.is_tls,
+                "tls": self._is_https_request(),
+                "domain": self.server.domain,
+                "proxy_mode": self.server.proxy_mode,
             })
             return
 
@@ -2925,6 +3000,8 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+        if not self._check_domain_host(path):
+            return
         if not path.startswith("/api/"):
             self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "不支持的方法"})
             return
@@ -2949,7 +3026,7 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
                 return
             token, csrf = self.server.auth.issue_session()
             cookie = f"wgr_sess={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={AuthManager.SESSION_TTL}"
-            if self.server.is_tls:
+            if self._is_https_request():
                 cookie += "; Secure"
             self._send_json(
                 HTTPStatus.OK,
@@ -2964,7 +3041,7 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/auth/logout":
                 cookie = "wgr_sess=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
-                if self.server.is_tls:
+                if self._is_https_request():
                     cookie += "; Secure"
                 self._send_json(HTTPStatus.OK, {"ok": True}, {"Set-Cookie": cookie})
                 return
@@ -3003,6 +3080,8 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+        if not self._check_domain_host(path):
+            return
         if not path.startswith("/api/"):
             self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "不支持的方法"})
             return
@@ -3030,6 +3109,8 @@ class WgrRequestHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+        if not self._check_domain_host(path):
+            return
         if not path.startswith("/api/"):
             self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "不支持的方法"})
             return
@@ -3080,6 +3161,9 @@ def main() -> None:
     ap.add_argument("--env", default="", help="Web 认证配置文件 (默认 <ctl>/web.env)")
     ap.add_argument("--tls-cert", default="", help="TLS 证书路径 (PEM)")
     ap.add_argument("--tls-key", default="", help="TLS 私钥路径 (PEM)")
+    ap.add_argument("--domain", default="", help="强制校验的反向代理访问域名 (如 panel.example.com)")
+    ap.add_argument("--proxy-mode", default="", help="反向代理类型标识 (caddy/nginx/external)")
+    ap.add_argument("--trust-proxy", action="store_true", help="信任来自本机回环反向代理的 X-Forwarded-* 请求头")
     ap.add_argument("--demo", action="store_true", help="启动内置演示模式（模拟 4 节点实时流量与全功能操作，登录密码: demo）")
     args = ap.parse_args()
 
@@ -3091,6 +3175,11 @@ def main() -> None:
         ctl_dir = Path(args.ctl)
 
     env_path = Path(args.env) if args.env else (ctl_dir / "web.env")
+    env_kv = read_kv_file(env_path) if not args.demo else {}
+    domain = args.domain or env_kv.get("WEB_DOMAIN", "")
+    proxy_mode = args.proxy_mode or env_kv.get("WEB_PROXY", "")
+    trust_proxy = bool(args.trust_proxy or domain)
+
     store = WgrStore(ctl_dir, Path(args.bin), demo=args.demo)
     auth = AuthManager(env_path, demo=args.demo)
     telemetry = TelemetryEngine(store)
@@ -3105,6 +3194,9 @@ def main() -> None:
         auth=auth,
         web_dir=Path(args.web_dir),
         is_tls=is_tls,
+        domain=domain,
+        proxy_mode=proxy_mode,
+        trust_proxy=trust_proxy,
     )
     if is_tls:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -3114,8 +3206,9 @@ def main() -> None:
 
     telemetry.start()
     scheme = "https" if is_tls else "http"
+    dom_tag = f" [domain={domain} proxy={proxy_mode or 'reverse-proxy'}]" if domain else ""
     mode_tag = " [DEMO 演示模式 · 密码: demo]" if args.demo else ""
-    print(f"[wgr-web] WireGuard-Relay Control Panel v{VERSION} listening on {scheme}://{args.host}:{args.port}{mode_tag}", flush=True)
+    print(f"[wgr-web] WireGuard-Relay Control Panel v{VERSION} listening on {scheme}://{args.host}:{args.port}{dom_tag}{mode_tag}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

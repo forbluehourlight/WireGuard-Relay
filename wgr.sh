@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.6.0"
+VERSION="1.6.1"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/
@@ -1018,7 +1018,11 @@ uninstall_local() { # uninstall_local [all]
   if [ "${1:-}" = all ]; then
     systemctl disable --now wgrelay-server.service wgrelay-web.service >/dev/null 2>&1
     web_fw_close 2>/dev/null || true
-    rm -f /etc/systemd/system/wgrelay-server.service /etc/systemd/system/wgrelay-web.service
+    rm -f /etc/systemd/system/wgrelay-server.service /etc/systemd/system/wgrelay-web.service \
+          /etc/caddy/wgr-panel.caddy /etc/nginx/conf.d/wgr-panel.conf \
+          /etc/nginx/sites-enabled/wgr-panel.conf /etc/nginx/sites-available/wgr-panel.conf
+    systemctl reload caddy 2>/dev/null || true
+    systemctl reload nginx 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null
     rm -rf "$BASE" /usr/local/bin/ssserver /usr/local/bin/snell-server /usr/local/bin/snell-server-v4 /usr/local/bin/snell-server-v5 /usr/local/bin/snell-server-v6 /usr/local/bin/phantun_server /usr/local/bin/phantun_client "$BIN"
     ok "已彻底卸载 WireGuard-Relay（含控制端数据与脚本）"
@@ -3019,8 +3023,9 @@ fw_ports() { # fw_ports 节点 -> 每行: 协议 端口 说明
   fi
   if [ "${NV[$X.N_MODE]}" = local ] && srv_enabled; then echo "TCP $SRV_PORT 控制端接入服务（被控端拉取配置）"; fi
   if [ "${NV[$X.N_MODE]}" = local ] && web_enabled; then
-    if [ "$WEB_HOST" != "127.0.0.1" ] && [ "$WEB_HOST" != "::1" ]; then
-      echo "TCP $WEB_PORT Web 可视化控制面板（HTTPS 远程访问，建议限制来源 IP）"
+    if [ "$WEB_PROXY" = caddy ] || [ "$WEB_PROXY" = nginx ]; then
+      echo "TCP 80 Web 控制面板反向代理（HTTPS 证书签发与 HTTP 跳转）"
+      echo "TCP 443 Web 控制面板反向代理（HTTPS 域名访问：${WEB_DOMAIN}）"
     fi
   fi
   if [ "${NV[$X.N_MODE]}" != local ] && srv_enabled; then
@@ -5466,13 +5471,23 @@ menu_bbr_local() { # 节点端独立 BBR 调优子菜单
 }
 
 # ============================================================
-#  Web 可视化控制面板（浏览器实时流量图 · 拓扑 · 全功能控制台）
+#  Web 可视化控制面板（强制域名反代 · 实时流量图 · 拓扑 · 桌面与 iOS 适配）
 # ============================================================
-web_load() {
-  WEB_HOST=""; WEB_PORT=""; WEB_TLS=""; WEB_PASS_HASH=""; WEB_SECRET=""
-  [ -f "$WEB_ENV" ] && . "$WEB_ENV"
+valid_domain() {
+  local d=$1
+  [ -n "$d" ] || return 1
+  is_ipv4 "$d" && return 1
+  [[ $d == *.* ]] || return 1
+  [[ $d =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
 }
-web_enabled() { web_load; [ -n "$WEB_PORT" ] && [ -n "$WEB_PASS_HASH" ]; }
+
+web_load() {
+  WEB_DOMAIN=""; WEB_PROXY=""; WEB_PORT=""; WEB_PASS_HASH=""; WEB_SECRET=""
+  WEB_HOST="127.0.0.1"; WEB_TLS="0"
+  [ -f "$WEB_ENV" ] && . "$WEB_ENV"
+  WEB_HOST="127.0.0.1"
+}
+web_enabled() { web_load; [ -n "$WEB_DOMAIN" ] && [ -n "$WEB_PORT" ] && [ -n "$WEB_PASS_HASH" ]; }
 
 web_raw_urls() { # web_raw_urls web/server.py -> 多镜像下载地址
   local rel=$1
@@ -5489,7 +5504,7 @@ web_raw_urls() { # web_raw_urls web/server.py -> 多镜像下载地址
 web_fetch_files() { # 同步 web/{server.py,index.html,styles.css,app.js} 到 $WEB_DIR
   mkdir -p "$WEB_DIR"
   chmod 700 "$WEB_DIR"
-  local self_dir="" f src u tmp
+  local self_dir="" f u tmp
   if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     self_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
   fi
@@ -5540,108 +5555,314 @@ print(f"pbkdf2_sha256$200000${salt}${dk.hex()}")
 PY
 }
 
-web_ensure_tls() { # 自动生成 ECDSA P-256 自签名 HTTPS 证书
-  local cert="$CTL/web-cert.pem" key="$CTL/web-key.pem"
-  if [ -s "$cert" ] && [ -s "$key" ]; then return 0; fi
-  local pub="" san="IP:127.0.0.1,DNS:localhost"
-  pub=$(detect_pub_local 2>/dev/null || true)
-  if [ -n "$pub" ]; then
-    if is_ipv4 "$pub"; then san+=",IP:$pub"; else san+=",DNS:$pub"; fi
-  fi
-  info "正在生成 ECDSA P-256 HTTPS 证书（$cert）..."
-  openssl ecparam -name prime256v1 -genkey -noout -out "$key" 2>/dev/null || return 1
-  if ! openssl req -new -x509 -key "$key" -out "$cert" -days 3650 \
-       -subj "/CN=wgr-panel" -addext "subjectAltName=$san" 2>/dev/null; then
-    openssl req -new -x509 -key "$key" -out "$cert" -days 3650 -subj "/CN=wgr-panel" 2>/dev/null || return 1
-  fi
-  chmod 600 "$key" "$cert"
-}
-
-web_fw_close() { # 清理旧的 Web 防火墙规则
+web_fw_close() { # 清理旧的直连 Web 端口规则及反代放行规则
   local p="${1:-}"
   if [ -z "$p" ]; then
     web_load; p="${WEB_PORT:-}"
   fi
-  [ -n "$p" ] || return 0
-  while iptables -w -D INPUT -p tcp --dport "$p" -m comment --comment wgr-web -j ACCEPT 2>/dev/null; do :; done
-  if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
-    firewall-cmd -q --remove-port="$p/tcp" 2>/dev/null || true
-    firewall-cmd -q --permanent --remove-port="$p/tcp" 2>/dev/null || true
+  if [ -n "$p" ]; then
+    while iptables -w -D INPUT -p tcp --dport "$p" -m comment --comment wgr-web -j ACCEPT 2>/dev/null; do :; done
+    if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
+      firewall-cmd -q --remove-port="$p/tcp" 2>/dev/null || true
+      firewall-cmd -q --permanent --remove-port="$p/tcp" 2>/dev/null || true
+    fi
+  fi
+  local rp
+  for rp in 80 443; do
+    while iptables -w -D INPUT -p tcp --dport "$rp" -m comment --comment wgr-web-proxy -j ACCEPT 2>/dev/null; do :; done
+  done
+  return 0
+}
+
+web_fw() { # 后端永不对外暴露端口；仅在使用本机 Caddy/Nginx 反代时放行 80/443
+  web_load
+  [ -n "$WEB_PORT" ] || return 0
+  # 清理历史遗留的后端端口对外放行规则
+  while iptables -w -D INPUT -p tcp --dport "$WEB_PORT" -m comment --comment wgr-web -j ACCEPT 2>/dev/null; do :; done
+  if [ "$WEB_PROXY" = caddy ] || [ "$WEB_PROXY" = nginx ]; then
+    local rp
+    for rp in 80 443; do
+      if ! iptables -w -C INPUT -p tcp --dport "$rp" -m comment --comment wgr-web-proxy -j ACCEPT 2>/dev/null; then
+        iptables -w -I INPUT 1 -p tcp --dport "$rp" -m comment --comment wgr-web-proxy -j ACCEPT 2>/dev/null || true
+      fi
+    done
+    if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
+      firewall-cmd -q --add-service=http --add-service=https 2>/dev/null || true
+      firewall-cmd -q --permanent --add-service=http --add-service=https 2>/dev/null || true
+    fi
   fi
   return 0
 }
 
-web_fw() { # 仅在非 127.0.0.1 监听时放行本机端口（ExecStartPre 调用）
-  web_load
-  [ -n "$WEB_PORT" ] || return 0
-  if [ "$WEB_HOST" = "127.0.0.1" ] || [ "$WEB_HOST" = "::1" ]; then
-    web_fw_close "$WEB_PORT"
+web_install_caddy() { # 安装 Caddy（优先系统源，失败则自动通过 GitHub/镜像下载官方静态二进制）
+  if has caddy; then return 0; fi
+  info "正在安装 Caddy 反向代理（用于全自动申请与续签 HTTPS 证书）..."
+  if pkg_install caddy >/dev/null 2>&1 && has caddy; then
+    ok "已通过系统软件源安装 Caddy"
     return 0
   fi
-  if ! iptables -w -C INPUT -p tcp --dport "$WEB_PORT" -m comment --comment wgr-web -j ACCEPT 2>/dev/null; then
-    iptables -w -I INPUT 1 -p tcp --dport "$WEB_PORT" -m comment --comment wgr-web -j ACCEPT 2>/dev/null || true
+  local arch="" cver="2.8.4" tmp u
+  case $(uname -m) in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) err "暂不支持架构 $(uname -m) 自动下载 Caddy，请改用 Nginx 或手动反代"; return 1 ;;
+  esac
+  tmp=$(mktemp -d)
+  local dl_ok=0
+  for u in $(release_urls "caddyserver/caddy/releases/download/v${cver}/caddy_${cver}_linux_${arch}.tar.gz"); do
+    if curl -fsSL --connect-timeout 10 --max-time 180 "$u" -o "$tmp/caddy.tgz" 2>/dev/null \
+       && tar -xzf "$tmp/caddy.tgz" -C "$tmp" caddy 2>/dev/null && [ -s "$tmp/caddy" ]; then
+      dl_ok=1; break
+    fi
+  done
+  if [ "$dl_ok" != 1 ]; then
+    rm -rf "$tmp"
+    err "Caddy 下载失败（可设置 WGR_GH_PROXY 或选择 Nginx / 外部反代）"
+    return 1
   fi
-  if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
-    firewall-cmd -q --add-port="$WEB_PORT/tcp" 2>/dev/null || true
-    firewall-cmd -q --permanent --add-port="$WEB_PORT/tcp" 2>/dev/null || true
+  install -m 755 "$tmp/caddy" /usr/local/bin/caddy
+  rm -rf "$tmp"
+  mkdir -p /etc/caddy /var/lib/caddy
+  cat > /etc/systemd/system/caddy.service <<EOF
+$MARK
+[Unit]
+Description=Caddy Reverse Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/caddy run --environ --config /etc/caddy/Caddyfile
+ExecReload=/usr/local/bin/caddy reload --config /etc/caddy/Caddyfile --force
+TimeoutStopSec=5s
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  ok "已安装 Caddy v${cver}（/usr/local/bin/caddy）"
+}
+
+web_setup_caddy() {
+  web_install_caddy || return 1
+  mkdir -p /etc/caddy
+  cat > /etc/caddy/wgr-panel.caddy <<EOF
+$MARK
+${WEB_DOMAIN} {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:${WEB_PORT} {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+    }
+}
+EOF
+  if [ ! -f /etc/caddy/Caddyfile ]; then
+    printf '%s\nimport /etc/caddy/wgr-panel.caddy\n' "$MARK" > /etc/caddy/Caddyfile
+  elif ! grep -q "wgr-panel.caddy" /etc/caddy/Caddyfile; then
+    printf '\nimport /etc/caddy/wgr-panel.caddy\n' >> /etc/caddy/Caddyfile
   fi
-  return 0
+  local cbin; cbin=$(command -v caddy)
+  if ! "$cbin" validate --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
+    err "Caddyfile 校验失败，请检查 /etc/caddy/Caddyfile"
+    "$cbin" validate --config /etc/caddy/Caddyfile || true
+    return 1
+  fi
+  web_fw
+  systemctl enable caddy >/dev/null 2>&1 || true
+  if systemctl is-active -q caddy 2>/dev/null; then
+    systemctl reload caddy 2>/dev/null || systemctl restart caddy
+  else
+    systemctl restart caddy
+  fi
+  if systemctl is-active -q caddy 2>/dev/null; then
+    ok "Caddy 反向代理已生效：https://${WEB_DOMAIN} → 127.0.0.1:${WEB_PORT}"
+    info "Caddy 将在后台自动向 Let's Encrypt 签发并续签 HTTPS 证书（通常 10-30 秒内就绪）。"
+  else
+    err "Caddy 启动失败（请检查 80/443 端口是否被其他程序占用）："
+    journalctl -u caddy -n 15 --no-pager 2>/dev/null || true
+    return 1
+  fi
+}
+
+web_setup_nginx() {
+  if ! has nginx; then
+    if yesno "本机未检测到 Nginx，是否现在自动安装 Nginx？" y; then
+      pkg_install nginx || { err "Nginx 安装失败"; return 1; }
+    else
+      warn "已跳过 Nginx 安装，以下为您展示手动配置模板："
+      web_print_external_guide
+      return 0
+    fi
+  fi
+  local conf_file="/etc/nginx/conf.d/wgr-panel.conf"
+  if [ ! -d /etc/nginx/conf.d ] && [ -d /etc/nginx/sites-available ]; then
+    conf_file="/etc/nginx/sites-available/wgr-panel.conf"
+  fi
+  local cert="/etc/letsencrypt/live/${WEB_DOMAIN}/fullchain.pem"
+  local key="/etc/letsencrypt/live/${WEB_DOMAIN}/privkey.pem"
+  if [ -s "$cert" ] && [ -s "$key" ]; then
+    cat > "$conf_file" <<EOF
+$MARK
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${WEB_DOMAIN};
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name ${WEB_DOMAIN};
+
+    ssl_certificate     ${cert};
+    ssl_certificate_key ${key};
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:WGRSSL:10m;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    location / {
+        proxy_pass http://127.0.0.1:${WEB_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 120s;
+    }
+}
+EOF
+  else
+    cat > "$conf_file" <<EOF
+$MARK
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${WEB_DOMAIN};
+
+    location / {
+        proxy_pass http://127.0.0.1:${WEB_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 120s;
+    }
+}
+EOF
+  fi
+  if [ "$conf_file" = "/etc/nginx/sites-available/wgr-panel.conf" ] && [ -d /etc/nginx/sites-enabled ]; then
+    ln -sf "$conf_file" /etc/nginx/sites-enabled/wgr-panel.conf
+  fi
+  web_fw
+  if ! nginx -t >/dev/null 2>&1; then
+    err "Nginx 配置语法测试失败："
+    nginx -t || true
+    return 1
+  fi
+  systemctl enable nginx >/dev/null 2>&1 || true
+  systemctl reload nginx 2>/dev/null || systemctl restart nginx
+  ok "已写入 Nginx 反代配置并重载：${conf_file}"
+
+  if [ ! -s "$cert" ]; then
+    echo
+    info "${BLD}下一步：为 ${WEB_DOMAIN} 签发 HTTPS 证书${RST}"
+    if has certbot; then
+      if yesno "检测到本机已安装 certbot，是否立即自动为 ${WEB_DOMAIN} 申请 Let's Encrypt 证书？" y; then
+        certbot --nginx -d "$WEB_DOMAIN" --redirect || warn "自动签发失败，请确认域名已解析且 80 端口已放行后手动执行：certbot --nginx -d ${WEB_DOMAIN}"
+      fi
+    else
+      echo "  可执行以下命令一键申请免费 HTTPS 证书（或使用宝塔/1Panel/Cloudflare 源站证书）："
+      echo "    ${GRN}apt-get install -y certbot python3-certbot-nginx && certbot --nginx -d ${WEB_DOMAIN}${RST}"
+    fi
+  fi
+}
+
+web_print_external_guide() {
+  web_load
+  local dom="${WEB_DOMAIN:-panel.example.com}"
+  local port="${WEB_PORT:-$WEB_PORT_DEFAULT}"
+  title "反向代理手动配置指引（${dom} → 127.0.0.1:${port}）"
+  cat <<EOF
+  ${BLD}后端服务仅监听本机 127.0.0.1:${port}，并强制校验 Host = ${dom}。${RST}
+  请按您使用的反向代理平台复制对应配置：
+
+  ${BLD}▶ 方案 A：Nginx / 宝塔面板 / 1Panel / Nginx Proxy Manager${RST}
+    • 网站域名：${CYN}${dom}${RST}（务必开启 SSL / HTTPS）
+    • 反代目标：${CYN}http://127.0.0.1:${port}${RST}
+    • 核心配置片段：
+      location / {
+          proxy_pass http://127.0.0.1:${port};
+          proxy_http_version 1.1;
+          proxy_set_header Host \$host;
+          proxy_set_header X-Real-IP \$remote_addr;
+          proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto \$scheme;
+          proxy_read_timeout 120s;
+      }
+
+  ${BLD}▶ 方案 B：自有 Caddy${RST}
+      ${dom} {
+          reverse_proxy 127.0.0.1:${port}
+      }
+
+  ${BLD}▶ 方案 C：Cloudflare Tunnel (cloudflared) — 无需开放 80/443，IP 被墙也能访问${RST}
+    1) 在 Cloudflare Zero Trust → Networks → Tunnels 创建隧道并在本机安装 cloudflared
+    2) 添加 Public Hostname：
+       • Subdomain / Domain：${CYN}${dom}${RST}
+       • Service Type：${CYN}HTTP${RST}    URL：${CYN}127.0.0.1:${port}${RST}
+       • Additional application settings → HTTP Settings → HTTP Host Header：填写 ${CYN}${dom}${RST}
+    3) 保存后直接通过 ${GRN}https://${dom}${RST} 访问（桌面端与 iOS 浏览器均原生适配）
+EOF
 }
 
 web_access_info() {
   web_load
-  local pub="" ln=""
-  ln=$(local_node 2>/dev/null || true)
-  if [ -n "$ln" ] && [ -n "${NV[$ln.N_PUB]:-}" ]; then
-    pub="${NV[$ln.N_PUB]}"
-  else
-    pub=$(detect_pub_local 2>/dev/null || true)
-  fi
-  pub=${pub:-"<此VPS公网IP>"}
+  local pmode_lbl="外部反向代理"
+  case "${WEB_PROXY:-external}" in
+    caddy) pmode_lbl="Caddy 自动 HTTPS 反向代理" ;;
+    nginx) pmode_lbl="本机 Nginx 反向代理" ;;
+  esac
   echo
-  if [ "$WEB_HOST" = "127.0.0.1" ] || [ "$WEB_HOST" = "::1" ]; then
-    ok "Web 控制面板已运行（仅本机环回监听 ${BLD}127.0.0.1:${WEB_PORT}${RST}，公网零暴露）"
-    echo
-    echo "  ${BLD}在您的电脑终端执行 SSH 隧道命令：${RST}"
-    echo "    ${GRN}ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@${pub}${RST}"
-    echo "  ${BLD}然后用浏览器打开：${RST}"
-    echo "    ${CYN}http://127.0.0.1:${WEB_PORT}${RST}"
+  ok "Web 控制面板已运行：${CYN}https://${WEB_DOMAIN}${RST}"
+  echo "  反向代理：${BLD}${pmode_lbl}${RST}   后端回环：${DIM}127.0.0.1:${WEB_PORT}（公网不可直连 · 强制域名 Host 校验）${RST}"
+  echo "  终端支持：${DIM}已同步适配桌面端浏览器与 iOS Safari，挂代理或直连均可随时访问${RST}"
+  if [ "$WEB_PROXY" = caddy ] || [ "$WEB_PROXY" = nginx ]; then
+    warn "请确认控制端云防火墙/安全组已放行 ${BLD}TCP 80${RST} 与 ${BLD}TCP 443${RST}（后端端口 ${WEB_PORT} 无需放行）。"
   else
-    local scheme="http"
-    [ "$WEB_TLS" = "1" ] && scheme="https"
-    ok "Web 控制面板已运行：${CYN}${scheme}://${pub}:${WEB_PORT}${RST}"
-    if [ "$WEB_TLS" = "1" ]; then
-      info "已启用自签名 HTTPS (ECDSA P-256) 加密传输，首次访问请在浏览器点击「继续访问」。"
-    fi
-    warn "请在控制端云防火墙/安全组放行 ${BLD}TCP ${WEB_PORT}${RST}（强烈建议在安全组仅放行您自己的常用 IP）。"
+    info "您选择了外部反向代理模式，可随时执行 ${GRN}wgr web proxy${RST} 查看反代配置指引。"
   fi
 }
 
 web_start() {
   web_load
-  if [ -z "$WEB_PORT" ] || [ -z "$WEB_PASS_HASH" ]; then
-    err "尚未配置 Web 控制面板，请先运行设置向导"; return 1
+  if [ -z "$WEB_DOMAIN" ] || [ -z "$WEB_PORT" ] || [ -z "$WEB_PASS_HASH" ]; then
+    err "尚未完成反向代理域名与密码配置，请先运行向导：wgr web setup"; return 1
   fi
   need_cmds python3:python3 openssl:openssl curl:curl || return 1
   if [ ! -f "$WEB_DIR/server.py" ] || [ ! -f "$WEB_DIR/app.js" ]; then
     web_fetch_files || return 1
   fi
-  local tls_args="" probe_proto="http"
-  if [ "$WEB_TLS" = "1" ]; then
-    web_ensure_tls || { err "生成 HTTPS 证书失败"; return 1; }
-    tls_args=" --tls-cert $CTL/web-cert.pem --tls-key $CTL/web-key.pem"
-    probe_proto="https"
-  fi
   cat > /etc/systemd/system/wgrelay-web.service <<EOF
 $MARK
 [Unit]
-Description=WireGuard-Relay Web Control Panel (${WEB_HOST}:${WEB_PORT})
+Description=WireGuard-Relay Web Control Panel (127.0.0.1:${WEB_PORT} via ${WEB_DOMAIN})
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 ExecStartPre=-$BIN _webfw
-ExecStart=/usr/bin/env python3 $WEB_DIR/server.py --host ${WEB_HOST} --port ${WEB_PORT} --ctl $CTL --bin $BIN --web-dir $WEB_DIR --env $WEB_ENV${tls_args}
+ExecStart=/usr/bin/env python3 $WEB_DIR/server.py --host 127.0.0.1 --port ${WEB_PORT} --ctl $CTL --bin $BIN --web-dir $WEB_DIR --env $WEB_ENV --domain ${WEB_DOMAIN} --proxy-mode ${WEB_PROXY:-external} --trust-proxy
 Restart=always
 RestartSec=3
 
@@ -5653,7 +5874,7 @@ EOF
   systemctl restart wgrelay-web
   local i ok_h=0
   for i in 1 2 3 4 5; do
-    if curl -ksSf --max-time 2 "${probe_proto}://127.0.0.1:${WEB_PORT}/api/health" >/dev/null 2>&1; then
+    if curl -fsS --max-time 2 "http://127.0.0.1:${WEB_PORT}/api/health" >/dev/null 2>&1; then
       ok_h=1; break
     fi
     sleep 1
@@ -5671,34 +5892,73 @@ web_stop() {
   web_load
   systemctl disable --now wgrelay-web.service >/dev/null 2>&1 || true
   web_fw_close "${WEB_PORT:-}"
-  ok "已停止 Web 控制面板并关闭端口放行"
+  ok "已停止 Web 控制面板"
 }
 
 web_setup() {
-  title "配置 Web 可视化控制面板"
+  title "配置 Web 可视化控制面板（强制域名反向代理向导）"
   cat <<EOF
   控制面板直接运行在本控制端 VPS 上，零外部依赖（纯 Python 3 标准库 + 离线前端），
-  提供 Ubiquiti / Surge 风格的实时流量波形、交互拓扑、节点/链路/转发管理、二维码导出与 BBR 调优。
+  提供实时流量波形、交互拓扑、节点/链路/转发管理、二维码导出与 BBR 调优，并同时适配桌面端与 iOS 浏览器。
 
-  ${BLD}请选择监听方式：${RST}
-   1) ${GRN}仅本机监听 127.0.0.1（推荐 · 零公网暴露，使用 SSH 隧道在本地浏览器打开）${RST}
-   2) 远程浏览器访问 0.0.0.0（自动开启 ECDSA HTTPS 加密 + PBKDF2 密码 + 防爆破锁定）
+  ${BLD}安全访问机制：${RST}
+  控制面板后端强制仅监听本机回环 ${BLD}127.0.0.1${RST}，必须通过「域名 + HTTPS 反向代理」访问：
+   • 彻底避免裸 IP / 端口暴露扫描，同时完美兼容代理、CDN（Cloudflare）与手机浏览器随时访问。
 EOF
+
   web_load
-  local old_port="${WEB_PORT:-}" m def_m=1
-  [ "${WEB_HOST:-127.0.0.1}" != "127.0.0.1" ] && def_m=2
-  ask m "请选择监听方式" "$def_m"
-  if [ "$m" = 2 ]; then
-    WEB_HOST="0.0.0.0"
-    WEB_TLS="1"
+  local old_port="${WEB_PORT:-}" pub="" ln=""
+  ln=$(local_node 2>/dev/null || true)
+  if [ -n "$ln" ] && [ -n "${NV[$ln.N_PUB]:-}" ]; then
+    pub="${NV[$ln.N_PUB]}"
   else
-    WEB_HOST="127.0.0.1"
-    WEB_TLS="0"
+    pub=$(detect_pub_local 2>/dev/null || true)
   fi
 
+  # ---- 步骤 1/5：域名与 DNS 引导 ----
+  echo
+  title "步骤 1 / 5：准备面板域名并验证 DNS 解析"
+  echo "  请先在您的域名服务商（Cloudflare / 阿里云 / 腾讯云 / Namecheap 等）完成以下解析："
+  if [ -n "$pub" ]; then
+    echo "   1) 添加一条 ${BLD}A 记录${RST}：将面板域名（如 ${CYN}panel.yourdomain.com${RST}）指向本机公网 IP：${GRN}${pub}${RST}"
+  else
+    echo "   1) 添加一条 ${BLD}A 记录${RST}：将面板域名指向本控制端 VPS 的公网 IP"
+  fi
+  echo "   2) 若开启 Cloudflare 代理（橙色云朵），请将 SSL/TLS 模式设为 ${BLD}完全 (Full)${RST} 或 ${BLD}完全(严格)${RST}"
+  echo "   3) 若计划使用 ${BLD}Cloudflare Tunnel${RST}（无需暴露 VPS IP），可直接输入目标域名继续"
+  echo
+
+  local dom raw_dom resolved=""
+  while :; do
+    ask raw_dom "请输入控制面板专用域名（不含 https://）" "${WEB_DOMAIN:-}"
+    dom=$(printf '%s' "$raw_dom" | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##' | tr '[:upper:]' '[:lower:]')
+    if ! valid_domain "$dom"; then
+      err "域名格式无效（不支持裸 IP，请填写完整域名，例如 panel.example.com）"
+      continue
+    fi
+    info "正在检测域名 ${dom} 的 DNS 解析..."
+    resolved=$(resolve4 "$dom" 2>/dev/null || true)
+    if [ -n "$resolved" ] && [ -n "$pub" ] && [ "$resolved" = "$pub" ]; then
+      ok "DNS 校验通过：${dom} → ${resolved}（已正确指向本机）"
+      break
+    elif [ -n "$resolved" ]; then
+      warn "${dom} 当前解析到 ${resolved}（本机公网 IP 为 ${pub:-未知}）"
+      info "若您启用了 Cloudflare 代理、CDN 或外部前置反代，属正常情况。"
+      if yesno "确认使用域名 ${dom} 继续配置？" y; then break; fi
+    else
+      warn "暂未查询到 ${dom} 的 A 记录（可能 DNS 尚未生效，或您准备使用 Cloudflare Tunnel）。"
+      if yesno "仍要使用域名 ${dom} 继续配置？" y; then break; fi
+    fi
+  done
+  WEB_DOMAIN=$dom
+
+  # ---- 步骤 2/5：本机回环端口 ----
+  echo
+  title "步骤 2 / 5：配置后端本机回环端口"
+  echo "  ${DIM}后端固定绑定 127.0.0.1（仅允许本机反代转发，公网无法直连，无需在云防火墙开放此端口）。${RST}"
   local a
   while :; do
-    ask a "控制面板监听端口 (TCP)" "${WEB_PORT:-$WEB_PORT_DEFAULT}"
+    ask a "后端本机监听端口 (127.0.0.1)" "${WEB_PORT:-$WEB_PORT_DEFAULT}"
     if valid_port "$a"; then break; fi
     err "端口无效 (1-65535)"
   done
@@ -5707,7 +5967,32 @@ EOF
   fi
   WEB_PORT=$a
 
-  if [ -z "$WEB_PASS_HASH" ] || yesno "是否设置/重置控制台登录密码？" n; then
+  # ---- 步骤 3/5：选择反向代理方案 ----
+  echo
+  title "步骤 3 / 5：选择 HTTPS 反向代理方案"
+  local p80="" p443=""
+  p80=$(ss -tlnp 2>/dev/null | awk '$4~/:80$/{print $6; exit}' || true)
+  p443=$(ss -tlnp 2>/dev/null | awk '$4~/:443$/{print $6; exit}' || true)
+  if [ -n "$p80" ] || [ -n "$p443" ]; then
+    info "当前本机 Web 端口占用：80=${p80:-空闲}  443=${p443:-空闲}"
+  fi
+  echo "   1) ${GRN}自动安装并配置 Caddy（推荐 · 全自动签发/续签 HTTPS 证书，一步到位）${RST}"
+  echo "   2) 本机 Nginx 自动生成反代配置（适合已装 Nginx / 复用 443 端口的服务器）"
+  echo "   3) 外部反向代理 / 宝塔 / 1Panel / NPM / Cloudflare Tunnel（输出分步配置模板）"
+  local m def_m=1
+  case "${WEB_PROXY:-}" in nginx) def_m=2 ;; external) def_m=3 ;; esac
+  if [ -z "${WEB_PROXY:-}" ] && has nginx && [ -n "$p443" ]; then def_m=2; fi
+  ask m "请选择反向代理方案" "$def_m"
+  case $m in
+    2) WEB_PROXY="nginx" ;;
+    3) WEB_PROXY="external" ;;
+    *) WEB_PROXY="caddy" ;;
+  esac
+
+  # ---- 步骤 4/5：管理员密码 ----
+  echo
+  title "步骤 4 / 5：设置控制台登录密码"
+  if [ -z "$WEB_PASS_HASH" ] || yesno "是否重新设置控制台登录密码？" n; then
     local rand_pw pw
     rand_pw=$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))' 2>/dev/null || gen_snell_psk | cut -c1-16)
     while :; do
@@ -5721,9 +6006,21 @@ EOF
   if [ -z "$WEB_SECRET" ]; then
     WEB_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
   fi
-  kv_save "$WEB_ENV" WEB_HOST WEB_PORT WEB_TLS WEB_PASS_HASH WEB_SECRET
+  WEB_HOST="127.0.0.1"
+  WEB_TLS="0"
+  kv_save "$WEB_ENV" WEB_DOMAIN WEB_PROXY WEB_HOST WEB_PORT WEB_TLS WEB_PASS_HASH WEB_SECRET
+
+  # ---- 步骤 5/5：启动后端并应用反向代理 ----
+  echo
+  title "步骤 5 / 5：启动控制面板并应用反向代理"
   web_fetch_files || return 1
-  web_start
+  web_start || return 1
+
+  case "$WEB_PROXY" in
+    caddy)    web_setup_caddy ;;
+    nginx)    web_setup_nginx ;;
+    external) web_print_external_guide ;;
+  esac
 }
 
 web_passwd() {
@@ -5739,7 +6036,7 @@ web_passwd() {
   done
   WEB_PASS_HASH=$(web_hash_pass "$pw")
   WEB_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
-  kv_save "$WEB_ENV" WEB_HOST WEB_PORT WEB_TLS WEB_PASS_HASH WEB_SECRET
+  kv_save "$WEB_ENV" WEB_DOMAIN WEB_PROXY WEB_HOST WEB_PORT WEB_TLS WEB_PASS_HASH WEB_SECRET
   systemctl is-active -q wgrelay-web 2>/dev/null && systemctl restart wgrelay-web
   ok "控制台登录密码已更新（旧会话已自动失效）"
 }
@@ -5749,12 +6046,15 @@ web_status_show() {
   title "Web 可视化控制面板状态"
   if systemctl is-active -q wgrelay-web 2>/dev/null; then
     echo "  服务状态：${GRN}● 运行中 (wgrelay-web.service)${RST}"
-    echo "  监听地址：${BLD}${WEB_HOST}:${WEB_PORT}${RST}   TLS：$([ "$WEB_TLS" = 1 ] && echo "${GRN}HTTPS 已启用${RST}" || echo "${DIM}未启用（本地环回）${RST}")"
-    web_access_info
+    if [ -n "$WEB_DOMAIN" ]; then
+      web_access_info
+    else
+      warn "检测到旧版配置尚未绑定反向代理域名，请运行「1) 启动 / 配置 Web 控制面板」完成域名反代配置。"
+    fi
   elif web_enabled; then
-    echo "  服务状态：${YLW}● 已停止${RST}（已配置 ${WEB_HOST}:${WEB_PORT}）"
+    echo "  服务状态：${YLW}● 已停止${RST}（已绑定域名 ${BLD}https://${WEB_DOMAIN}${RST} → 127.0.0.1:${WEB_PORT}）"
   else
-    echo "  服务状态：${DIM}未配置（选择「启动 / 向导配置」即可 10 秒启用）${RST}"
+    echo "  服务状态：${DIM}未配置（选择「1) 启动 / 配置向导」按步骤完成域名反向代理配置）${RST}"
   fi
 }
 
@@ -5762,22 +6062,34 @@ menu_web() {
   while :; do
     load_all; cls; web_status_show
     echo; hr
-    echo "  1) 启动 / 配置 Web 控制面板（设置监听方式 · 端口 · 密码）"
-    echo "  2) 重启 Web 控制面板"
-    echo "  3) 停止并关闭 Web 控制面板"
-    echo "  4) 修改控制台登录密码"
-    echo "  5) 更新 Web 控制面板前端与后端文件"
-    echo "  6) 查看运行日志（最近 30 行）"
+    echo "  1) 启动 / 配置 Web 控制面板（分步域名反向代理向导）"
+    echo "  2) 查看 / 重新应用反向代理配置（Caddy / Nginx / 外部反代模板）"
+    echo "  3) 重启 Web 控制面板"
+    echo "  4) 停止 Web 控制面板"
+    echo "  5) 修改控制台登录密码"
+    echo "  6) 更新 Web 控制面板前端与后端文件"
+    echo "  7) 查看运行日志（最近 30 行）"
     echo "  0) 返回"
     local m d=1; systemctl is-active -q wgrelay-web 2>/dev/null && d=0
     ask m "请选择" "$d"
     case $m in
       1) web_setup; pause ;;
-      2) web_start; pause ;;
-      3) web_stop; pause ;;
-      4) web_passwd; pause ;;
-      5) web_fetch_files && { systemctl is-active -q wgrelay-web 2>/dev/null && systemctl restart wgrelay-web && ok "已更新并重启 Web 控制面板"; }; pause ;;
-      6) journalctl -u wgrelay-web -n 30 --no-pager 2>/dev/null || info "暂无日志"; pause ;;
+      2) web_load
+         if [ -z "$WEB_DOMAIN" ]; then
+           warn "尚未配置反向代理域名，请先选 1 完成向导"
+         else
+           case "$WEB_PROXY" in
+             caddy) web_setup_caddy ;;
+             nginx) web_setup_nginx ;;
+             *)     web_print_external_guide ;;
+           esac
+         fi
+         pause ;;
+      3) web_start; pause ;;
+      4) web_stop; pause ;;
+      5) web_passwd; pause ;;
+      6) web_fetch_files && { systemctl is-active -q wgrelay-web 2>/dev/null && systemctl restart wgrelay-web && ok "已更新并重启 Web 控制面板"; }; pause ;;
+      7) journalctl -u wgrelay-web -n 30 --no-pager 2>/dev/null || info "暂无日志"; pause ;;
       *) return ;;
     esac
   done
@@ -6049,7 +6361,7 @@ WireGuard-Relay v$VERSION — WireGuard + iptables 多机中转组网
   join <地址> <密钥> 被控端接入控制端（无需 SSH）
   sync              被控端立即从控制端同步
   bbr [命令]        BBR 智能调优：status | auto [节点] | bench [节点A] [节点B|--public] | profile <节点> <方案> | rollback [节点]
-  web [命令]        Web 可视化控制面板：setup | start | stop | restart | status | passwd | update
+  web [命令]        Web 可视化控制面板：setup | proxy | start | stop | restart | status | passwd | update
   update            更新脚本
   uninstall         卸载本机（含控制端数据）
   version           显示版本
@@ -6184,12 +6496,15 @@ main() {
       case ${2:-} in
         "") if [ -t 0 ]; then menu_web; else web_status_show; fi ;;
         setup) web_setup ;;
+        proxy) web_load
+               if [ -z "$WEB_DOMAIN" ]; then err "尚未配置反向代理域名，请先执行 wgr web setup"; return 1; fi
+               case "$WEB_PROXY" in caddy) web_setup_caddy ;; nginx) web_setup_nginx ;; *) web_print_external_guide ;; esac ;;
         start|restart) web_start ;;
         stop) web_stop ;;
         status) web_status_show ;;
         passwd) web_passwd ;;
         update) web_fetch_files && { systemctl is-active -q wgrelay-web 2>/dev/null && systemctl restart wgrelay-web && ok "已更新并重启 Web 控制面板"; } ;;
-        *) die "用法: wgr web [setup|start|stop|restart|status|passwd|update]" ;;
+        *) die "用法: wgr web [setup|proxy|start|stop|restart|status|passwd|update]" ;;
       esac ;;
     serve)   ctl_prepare; load_all; server_setup ;;
     update)  need_root; do_update ;;
