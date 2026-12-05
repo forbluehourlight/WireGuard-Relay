@@ -199,6 +199,10 @@
     exportTab: "cards",
     topoTransform: { x: 0, y: 0, k: 1 },
     topoSelected: null,
+    topoInspectorOpen: false,
+    topoUserAdjusted: false,
+    topoBounds: null,
+    topoAbort: null,
     topoInited: false,
     pollTimer: null,
     jobTimer: null,
@@ -722,6 +726,14 @@
         renderForwards();
       } else if (APP.route === "chains" && !APP.drawerOpen) {
         renderChains();
+      } else if (APP.route === "deploy" && !APP.jobTimer) {
+        const hasPending = (APP.state?.nodes || []).some((n) => n.sync_state !== "synced");
+        if (hasPending) {
+          const st = await api("GET", "/api/state");
+          APP.state = st;
+          updateChrome();
+          renderDeploy();
+        }
       }
     } catch {
       // silent during background poll
@@ -780,6 +792,10 @@
       root.classList.remove("view-enter");
       void root.offsetWidth;
       root.classList.add("view-enter");
+    }
+    if (route === "topology") {
+      APP.topoUserAdjusted = false;
+      APP.topoInspectorOpen = false;
     }
     if (route === "exports") loadExports();
     if (route === "deploy" || route === "diagnostics" || route === "bbr") loadJobsList();
@@ -1383,30 +1399,66 @@
   }
 
   // ========================================================================
-  //  VIEW 2: Interactive SVG Network Topology
+  //  VIEW 2: Interactive SVG Network Topology (Full-Canvas + Collapsible Inspector)
   // ========================================================================
+  function setTopoInspector(open) {
+    APP.topoInspectorOpen = !!open;
+    const layout = $("#topo-layout");
+    const insp = $("#topo-inspector");
+    const bd = $("#topo-insp-backdrop");
+    if (layout) layout.classList.toggle("inspector-open", APP.topoInspectorOpen);
+    if (insp) {
+      insp.classList.toggle("open", APP.topoInspectorOpen);
+      insp.setAttribute("aria-hidden", APP.topoInspectorOpen ? "false" : "true");
+    }
+    if (bd) bd.classList.toggle("open", APP.topoInspectorOpen);
+  }
+
   function renderTopologyPage() {
+    if (APP.topoAbort) {
+      APP.topoAbort.abort();
+      APP.topoAbort = null;
+    }
+    APP.topoAbort = new AbortController();
+    const { signal } = APP.topoAbort;
+
     $("#view-root").innerHTML = `
-      <div class="topo-layout">
+      <div class="topo-layout${APP.topoInspectorOpen ? " inspector-open" : ""}" id="topo-layout">
         <div class="topo-stage" id="topo-stage">
           <svg id="topo-svg" class="topo-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+
+          <div class="topo-controls">
+            <button class="btn btn-ghost btn-sm" id="topo-zoom-out" title="缩小">−</button>
+            <span class="topo-zoom-pct num" id="topo-zoom-pct" title="点击自适应居中">100%</span>
+            <button class="btn btn-ghost btn-sm" id="topo-zoom-in" title="放大">+</button>
+            <button class="btn btn-ghost btn-sm" id="topo-fit" title="自适应全部节点">适应</button>
+          </div>
+
+          <button type="button" class="topo-insp-toggle" id="topo-inspector-toggle" title="展开对象检查器">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+            <span>对象检查器</span>
+          </button>
+
           <div class="topo-legend">
             <span class="topo-legend-item"><i class="topo-line" style="background:var(--accent-violet);"></i>WG-TCP 伪装</span>
             <span class="topo-legend-item"><i class="topo-line" style="background:var(--accent-emerald);"></i>WireGuard</span>
             <span class="topo-legend-item"><i class="topo-line" style="background:var(--accent-amber);"></i>IX 内网直转</span>
             <span class="topo-legend-item"><i class="topo-line" style="background:var(--accent-cyan);"></i>iptables 直转</span>
-          </div>
-          <div class="topo-controls">
-            <button class="btn btn-ghost btn-sm" id="topo-zoom-in" title="放大">+</button>
-            <button class="btn btn-ghost btn-sm" id="topo-zoom-out" title="缩小">−</button>
-            <button class="btn btn-ghost btn-sm" id="topo-fit" title="重置视图">适应</button>
+            <span class="topo-legend-hint">点击节点或连线查看详情 · 滚轮缩放 / 拖拽平移</span>
           </div>
         </div>
 
-        <aside class="topo-inspector">
+        <div class="topo-insp-backdrop${APP.topoInspectorOpen ? " open" : ""}" id="topo-insp-backdrop"></div>
+        <aside class="topo-inspector${APP.topoInspectorOpen ? " open" : ""}" id="topo-inspector" aria-hidden="${APP.topoInspectorOpen ? "false" : "true"}">
+          <div class="sheet-grabber mobile-only"><span></span></div>
           <div class="card-head">
-            <h2 class="card-title">对象检查器</h2>
-            <span class="card-sub">点击节点或连线</span>
+            <div>
+              <h2 class="card-title">对象检查器</h2>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="topo-inspector-close" title="收起检查器">
+              <span>收起</span>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
           </div>
           <div class="topo-inspector-body" id="topo-inspector-body"></div>
         </aside>
@@ -1414,75 +1466,165 @@
     `;
 
     const stage = $("#topo-stage");
-    let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
-    let pinchDist = 0, pinchScale = 1;
+    let dragging = false, moved = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    let pinchDist = 0, pinchScale = 1, pinchOx = 0, pinchOy = 0, pinchMidX = 0, pinchMidY = 0;
+
+    const zoomAround = (cx, cy, nextK) => {
+      const clamped = Math.max(0.45, Math.min(2.6, nextK));
+      const ratio = clamped / (APP.topoTransform.k || 1);
+      APP.topoTransform.x = cx - (cx - APP.topoTransform.x) * ratio;
+      APP.topoTransform.y = cy - (cy - APP.topoTransform.y) * ratio;
+      APP.topoTransform.k = clamped;
+      APP.topoUserAdjusted = true;
+      applyTopoTransform();
+    };
 
     stage.addEventListener("wheel", (e) => {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.1 : 0.9;
-      APP.topoTransform.k = Math.max(0.45, Math.min(2.4, APP.topoTransform.k * factor));
-      applyTopoTransform();
-    }, { passive: false });
+      const r = stage.getBoundingClientRect();
+      const factor = e.deltaY < 0 ? 1.12 : 0.89;
+      zoomAround(e.clientX - r.left, e.clientY - r.top, APP.topoTransform.k * factor);
+    }, { passive: false, signal });
 
     stage.addEventListener("mousedown", (e) => {
-      if (e.target.closest("[data-topo-click]")) return;
+      if (e.target.closest("[data-topo-click]") || e.target.closest(".topo-controls") || e.target.closest(".topo-insp-toggle") || e.target.closest(".topo-legend")) return;
       dragging = true;
+      moved = false;
       sx = e.clientX; sy = e.clientY;
       ox = APP.topoTransform.x; oy = APP.topoTransform.y;
-    });
+    }, { signal });
     window.addEventListener("mousemove", (e) => {
       if (!dragging) return;
-      APP.topoTransform.x = ox + (e.clientX - sx);
-      APP.topoTransform.y = oy + (e.clientY - sy);
+      const dx = e.clientX - sx, dy = e.clientY - sy;
+      if (Math.hypot(dx, dy) > 4) moved = true;
+      APP.topoTransform.x = ox + dx;
+      APP.topoTransform.y = oy + dy;
+      APP.topoUserAdjusted = true;
       applyTopoTransform();
-    });
-    window.addEventListener("mouseup", () => { dragging = false; });
+    }, { signal });
+    window.addEventListener("mouseup", () => {
+      if (dragging && !moved && APP.topoInspectorOpen) setTopoInspector(false);
+      dragging = false;
+    }, { signal });
 
-    // iOS / Touch 1-finger pan + 2-finger pinch-to-zoom
+    // iOS / Touch 1-finger pan + 2-finger pinch-to-zoom around pinch midpoint
     const touchDist = (t1, t2) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
     stage.addEventListener("touchstart", (e) => {
+      if (e.target.closest(".topo-controls") || e.target.closest(".topo-insp-toggle") || e.target.closest(".topo-legend")) return;
       if (e.touches.length === 1 && !e.target.closest("[data-topo-click]")) {
         dragging = true;
+        moved = false;
         sx = e.touches[0].clientX; sy = e.touches[0].clientY;
         ox = APP.topoTransform.x; oy = APP.topoTransform.y;
       } else if (e.touches.length === 2) {
         dragging = false;
+        const r = stage.getBoundingClientRect();
         pinchDist = touchDist(e.touches[0], e.touches[1]);
         pinchScale = APP.topoTransform.k;
+        pinchOx = APP.topoTransform.x;
+        pinchOy = APP.topoTransform.y;
+        pinchMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left;
+        pinchMidY = (e.touches[0].clientY + e.touches[1].clientY) / 2 - r.top;
       }
-    }, { passive: true });
+    }, { passive: true, signal });
     stage.addEventListener("touchmove", (e) => {
       if (e.touches.length === 1 && dragging) {
         e.preventDefault();
-        APP.topoTransform.x = ox + (e.touches[0].clientX - sx) * 1.4;
-        APP.topoTransform.y = oy + (e.touches[0].clientY - sy) * 1.4;
+        const dx = e.touches[0].clientX - sx, dy = e.touches[0].clientY - sy;
+        if (Math.hypot(dx, dy) > 4) moved = true;
+        APP.topoTransform.x = ox + dx;
+        APP.topoTransform.y = oy + dy;
+        APP.topoUserAdjusted = true;
         applyTopoTransform();
       } else if (e.touches.length === 2 && pinchDist > 0) {
         e.preventDefault();
-        const ratio = touchDist(e.touches[0], e.touches[1]) / pinchDist;
-        APP.topoTransform.k = Math.max(0.45, Math.min(2.4, pinchScale * ratio));
+        const r = stage.getBoundingClientRect();
+        const curMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left;
+        const curMidY = (e.touches[0].clientY + e.touches[1].clientY) / 2 - r.top;
+        const nextK = Math.max(0.45, Math.min(2.6, pinchScale * (touchDist(e.touches[0], e.touches[1]) / pinchDist)));
+        const ratio = nextK / (pinchScale || 1);
+        APP.topoTransform.x = curMidX - (pinchMidX - pinchOx) * ratio;
+        APP.topoTransform.y = curMidY - (pinchMidY - pinchOy) * ratio;
+        APP.topoTransform.k = nextK;
+        APP.topoUserAdjusted = true;
         applyTopoTransform();
       }
-    }, { passive: false });
-    stage.addEventListener("touchend", () => { dragging = false; pinchDist = 0; }, { passive: true });
+    }, { passive: false, signal });
+    stage.addEventListener("touchend", () => {
+      if (dragging && !moved && APP.topoInspectorOpen) setTopoInspector(false);
+      dragging = false;
+      pinchDist = 0;
+    }, { passive: true, signal });
 
-    $("#topo-zoom-in").addEventListener("click", () => { APP.topoTransform.k = Math.min(2.4, APP.topoTransform.k * 1.18); applyTopoTransform(); });
-    $("#topo-zoom-out").addEventListener("click", () => { APP.topoTransform.k = Math.max(0.45, APP.topoTransform.k / 1.18); applyTopoTransform(); });
-    $("#topo-fit").addEventListener("click", () => { APP.topoTransform = { x: 0, y: 0, k: 1 }; applyTopoTransform(); });
+    $("#topo-zoom-in").addEventListener("click", () => {
+      zoomAround(stage.clientWidth / 2, stage.clientHeight / 2, APP.topoTransform.k * 1.18);
+    }, { signal });
+    $("#topo-zoom-out").addEventListener("click", () => {
+      zoomAround(stage.clientWidth / 2, stage.clientHeight / 2, APP.topoTransform.k / 1.18);
+    }, { signal });
+    const doFit = () => {
+      APP.topoUserAdjusted = false;
+      fitTopology();
+    };
+    $("#topo-fit").addEventListener("click", doFit, { signal });
+    $("#topo-zoom-pct").addEventListener("click", doFit, { signal });
+    $("#topo-inspector-toggle").addEventListener("click", () => {
+      if (!APP.topoSelected && APP.state?.nodes?.length) {
+        APP.topoSelected = { kind: "node", id: APP.state.nodes[0].name };
+        renderTopology();
+      }
+      setTopoInspector(true);
+    }, { signal });
+    $("#topo-inspector-close").addEventListener("click", () => setTopoInspector(false), { signal });
+    $("#topo-insp-backdrop").addEventListener("click", () => setTopoInspector(false), { signal });
 
     renderTopology();
   }
 
   function applyTopoTransform() {
     const vp = $("#topo-viewport");
-    if (vp) vp.setAttribute("transform", `translate(${APP.topoTransform.x}, ${APP.topoTransform.y}) scale(${APP.topoTransform.k})`);
+    if (vp) vp.setAttribute("transform", `translate(${APP.topoTransform.x.toFixed(1)}, ${APP.topoTransform.y.toFixed(1)}) scale(${APP.topoTransform.k.toFixed(4)})`);
+    const pct = $("#topo-zoom-pct");
+    if (pct) pct.textContent = `${Math.round((APP.topoTransform.k || 1) * 100)}%`;
+  }
+
+  function fitTopology() {
+    const stage = $("#topo-stage");
+    const b = APP.topoBounds;
+    if (!stage || !b) return;
+    const stageW = Math.max(300, stage.clientWidth);
+    const stageH = Math.max(340, stage.clientHeight);
+    const isPortrait = stageW < 640;
+    const padX = isPortrait ? 16 : 34;
+    const padTop = isPortrait ? 58 : 64;
+    const padBot = isPortrait ? 56 : 60;
+    const availW = Math.max(160, stageW - padX * 2);
+    const availH = Math.max(180, stageH - padTop - padBot);
+    const contentW = Math.max(120, b.maxX - b.minX);
+    const contentH = Math.max(120, b.maxY - b.minY);
+    const rawK = Math.min(availW / contentW, availH / contentH);
+    // Keep typography crisp & readable on both Desktop and iOS portrait
+    const k = isPortrait
+      ? Math.max(0.76, Math.min(1.08, rawK))
+      : Math.max(0.72, Math.min(1.25, rawK));
+    const cx = (b.minX + b.maxX) / 2;
+    const cy = (b.minY + b.maxY) / 2;
+    const targetCx = stageW / 2;
+    const targetCy = padTop + availH / 2;
+    APP.topoTransform = { x: targetCx - cx * k, y: targetCy - cy * k, k };
+    applyTopoTransform();
   }
 
   function renderTopology() {
     const svg = $("#topo-svg");
-    if (!svg || !APP.state) return;
+    const stage = $("#topo-stage");
+    if (!svg || !stage || !APP.state) return;
     const st = APP.state;
     const latest = APP.telemetry?.latest || {};
+
+    const stageW = Math.max(300, stage.clientWidth || 960);
+    const stageH = Math.max(340, stage.clientHeight || 560);
+    const vertical = stageW < 640;
 
     // Assign column depth for each node based on chain positions
     const roles = {};
@@ -1494,44 +1636,82 @@
       for (let i = 1; i < c.nodes.length - 1; i++) roles[c.nodes[i]].mid = true;
     }
 
-    const cols = [[], [], []]; // col 0: entry, col 1: mid/relay, col 2: exit
+    const rawTiers = [[], [], []]; // 0: entry, 1: mid/relay, 2: exit
     for (const n of st.nodes) {
       const r = roles[n.name];
-      if (r.entry && !r.exit) cols[0].push(n);
-      else if (r.mid && !r.entry && !r.exit) cols[1].push(n);
-      else if (r.exit) cols[2].push(n);
-      else if (n.is_exit) cols[2].push(n);
-      else if (n.pub) cols[0].push(n);
-      else cols[1].push(n);
+      if (r.entry && !r.exit) rawTiers[0].push(n);
+      else if (r.mid && !r.entry && !r.exit) rawTiers[1].push(n);
+      else if (r.exit) rawTiers[2].push(n);
+      else if (n.is_exit) rawTiers[2].push(n);
+      else if (n.pub) rawTiers[0].push(n);
+      else rawTiers[1].push(n);
     }
 
-    const pos = {};
-    const colOf = { __client__: -1, __internet__: 3 };
-    const colXs = [214, 484, 758];
-    const centerY = 260;
-    pos.__client__ = { x: 54, y: centerY };
-    pos.__internet__ = { x: 944, y: centerY };
+    // Collapse empty tiers so nodes sit closer and scale larger
+    const tiers = rawTiers.filter((a) => a.length > 0);
+    const NW = vertical ? 166 : 196;
+    const NH = vertical ? 86 : 92;
+    const ER = vertical ? 30 : 34;
 
-    cols.forEach((arr, ci) => {
-      const gap = arr.length === 2 ? 196 : 148;
-      const startY = centerY - ((arr.length - 1) * gap) / 2;
-      arr.forEach((n, i) => {
-        pos[n.name] = { x: colXs[ci], y: startY + i * gap };
-        colOf[n.name] = ci;
+    const pos = {};
+    const tierOf = { __client__: -1, __internet__: tiers.length };
+    const tierBoxes = [];
+
+    if (!vertical) {
+      const maxInTier = Math.max(1, ...tiers.map((a) => a.length));
+      const tierStepX = tiers.length >= 3 ? 318 : 340;
+      const nodeStepY = maxInTier >= 4 ? 130 : maxInTier === 3 ? 148 : 168;
+      const totalSpanX = Math.max(0, (tiers.length - 1) * tierStepX);
+      const startX = -totalSpanX / 2;
+
+      tiers.forEach((arr, ti) => {
+        const tx = startX + ti * tierStepX;
+        const startY = -((arr.length - 1) * nodeStepY) / 2;
+        let minY = Infinity, maxY = -Infinity;
+        arr.forEach((n, i) => {
+          const ny = startY + i * nodeStepY;
+          pos[n.name] = { x: tx, y: ny };
+          tierOf[n.name] = ti;
+          minY = Math.min(minY, ny - NH / 2);
+          maxY = Math.max(maxY, ny + NH / 2);
+        });
+        tierBoxes[ti] = { x: tx, minY, maxY };
       });
-    });
+      pos.__client__ = { x: startX - NW / 2 - 108, y: 0 };
+      pos.__internet__ = { x: startX + totalSpanX + NW / 2 + 108, y: 0 };
+    } else {
+      // Portrait iOS / mobile vertical top-to-bottom layout (full readable native card size!)
+      const tierStepY = 176;
+      const nodeStepX = 188;
+      const totalSpanY = Math.max(0, (tiers.length - 1) * tierStepY);
+      const startY = -totalSpanY / 2;
+
+      tiers.forEach((arr, ti) => {
+        const ty = startY + ti * tierStepY;
+        const startX = -((arr.length - 1) * nodeStepX) / 2;
+        let minX = Infinity, maxX = -Infinity;
+        arr.forEach((n, i) => {
+          const nx = startX + i * nodeStepX;
+          pos[n.name] = { x: nx, y: ty };
+          tierOf[n.name] = ti;
+          minX = Math.min(minX, nx - NW / 2);
+          maxX = Math.max(maxX, nx + NW / 2);
+        });
+        tierBoxes[ti] = { y: ty, minX, maxX };
+      });
+      pos.__client__ = { x: 0, y: startY - NH / 2 - 84 };
+      pos.__internet__ = { x: 0, y: startY + totalSpanY + NH / 2 + 84 };
+    }
 
     // Deduplicate physical edges between nodes
     const edgeMap = new Map();
     for (const c of st.chains) {
       if (c.error) continue;
       const ct = latest.chains?.[c.name] || {};
-      // Client -> Entry edge
       const eKey = `__client__->${c.nodes[0]}`;
       if (!edgeMap.has(eKey)) edgeMap.set(eKey, { from: "__client__", to: c.nodes[0], type: "client", chains: [], rtt: -1 });
       edgeMap.get(eKey).chains.push(c);
 
-      // Exit -> Internet edge
       const last = c.nodes[c.nodes.length - 1];
       const iKey = `${last}->__internet__`;
       if (!edgeMap.has(iKey)) edgeMap.set(iKey, { from: last, to: "__internet__", type: "internet", chains: [], rtt: -1 });
@@ -1552,7 +1732,6 @@
     const style = getComputedStyle(document.documentElement);
     const isDark = APP.theme === "dark";
     const topoPal = getPalette().topo[isDark ? "dark" : "light"];
-    const rimCol = topoPal.rim;
     const outerStroke = topoPal.outerStroke;
     const selectStroke = topoPal.selectStroke;
     const txtPri = style.getPropertyValue("--text-primary").trim();
@@ -1566,16 +1745,42 @@
           <stop offset="100%" stop-color="${topoPal.nodeBot}" stop-opacity="${topoPal.nodeBotOp}"/>
         </linearGradient>
         <linearGradient id="topo-pill-glass" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="${topoPal.pillTop}" stop-opacity="0.96"/>
-          <stop offset="100%" stop-color="${topoPal.pillBot}" stop-opacity="0.94"/>
+          <stop offset="0%" stop-color="${topoPal.pillTop}" stop-opacity="0.98"/>
+          <stop offset="100%" stop-color="${topoPal.pillBot}" stop-opacity="0.96"/>
         </linearGradient>
         <filter id="topo-shadow" x="-14%" y="-14%" width="128%" height="136%">
-          <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="${topoPal.shadow}" flood-opacity="${topoPal.shadowOp}"/>
+          <feDropShadow dx="0" dy="3" stdDeviation="4.5" flood-color="${topoPal.shadow}" flood-opacity="${topoPal.shadowOp}"/>
         </filter>
       </defs>
     `;
 
-    // Build SVG markup (paths layer + floating edge-label layer so badges never hide behind nodes)
+    // Build obstacle boxes for collision-free pill placement & bounding box calculation
+    const nodeBoxes = [];
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    const expandBounds = (x1, y1, x2, y2) => {
+      minX = Math.min(minX, x1); minY = Math.min(minY, y1);
+      maxX = Math.max(maxX, x2); maxY = Math.max(maxY, y2);
+    };
+    for (const ep of [pos.__client__, pos.__internet__]) {
+      nodeBoxes.push({ x1: ep.x - ER - 8, y1: ep.y - ER - 8, x2: ep.x + ER + 8, y2: ep.y + ER + 8 });
+      expandBounds(ep.x - ER, ep.y - ER, ep.x + ER, ep.y + ER);
+    }
+    for (const n of st.nodes) {
+      const p = pos[n.name];
+      if (!p) continue;
+      nodeBoxes.push({ x1: p.x - NW / 2 - 12, y1: p.y - NH / 2 - 12, x2: p.x + NW / 2 + 12, y2: p.y + NH / 2 + 12 });
+      expandBounds(p.x - NW / 2, p.y - NH / 2, p.x + NW / 2, p.y + NH / 2);
+    }
+
+    const placedPills = [];
+    const overlaps = (a, b) => !(a.x2 < b.x1 || a.x1 > b.x2 || a.y2 < b.y1 || a.y1 > b.y2);
+    const pillFits = (cx, cy, bw) => {
+      const box = { x1: cx - bw / 2 - 4, y1: cy - 13, x2: cx + bw / 2 + 4, y2: cy + 13 };
+      for (const nb of nodeBoxes) if (overlaps(box, nb)) return false;
+      for (const pb of placedPills) if (overlaps(box, pb)) return false;
+      return true;
+    };
+
     let edgesSvg = "";
     let pillsSvg = "";
     const pairCount = {};
@@ -1592,55 +1797,148 @@
       const idx = pairIdx[pk] || 0;
       pairIdx[pk] = idx + 1;
       const total = pairCount[pk];
-      let curveOffset = total > 1 ? (idx - (total - 1) / 2) * 58 : 0;
+      const multiOffset = total > 1 ? (idx - (total - 1) / 2) * 58 : 0;
 
-      // Gracefully arc skip-column edges above/below the middle column so they never cross behind middle nodes
-      const colSpan = Math.abs((colOf[e.to] ?? 0) - (colOf[e.from] ?? 0));
-      const hasMid = cols[1].length > 0;
-      if (colSpan >= 2 && hasMid && e.type !== "client" && e.type !== "internet") {
-        const goTop = p2.y <= centerY;
-        curveOffset += goTop ? -145 : 145;
-      }
+      const t1 = tierOf[e.from] ?? 0, t2 = tierOf[e.to] ?? 0;
+      const tierSpan = Math.abs(t2 - t1);
+      const isEp = e.type === "client" || e.type === "internet";
 
-      const x1 = p1.x + (e.from === "__client__" ? 32 : 76);
-      const x2 = p2.x - (e.to === "__internet__" ? 32 : 76);
       let pathD = "";
-      let bx = 0, by = 0;
-      if (curveOffset === 0) {
-        // Classic enterprise horizontal cubic S-curve branch
-        const mx = (x1 + x2) / 2;
-        pathD = `M ${x1} ${p1.y} C ${mx} ${p1.y}, ${mx} ${p2.y}, ${x2} ${p2.y}`;
-        bx = mx;
-        by = (p1.y + p2.y) / 2;
+      let evalPt;
+
+      if (!vertical) {
+        const dir = p2.x >= p1.x ? 1 : -1;
+        const x1 = p1.x + (e.from === "__client__" ? ER : (NW / 2) * dir);
+        const x2 = p2.x - (e.to === "__internet__" ? ER : (NW / 2) * dir);
+        const y1 = p1.y, y2 = p2.y;
+
+        if (tierSpan >= 2 && !isEp) {
+          // Route cleanly outside intervening tier envelope so lines never cross through middle nodes
+          const lo = Math.min(t1, t2) + 1, hi = Math.max(t1, t2) - 1;
+          let midMinY = Infinity, midMaxY = -Infinity;
+          for (let ti = lo; ti <= hi; ti++) {
+            if (tierBoxes[ti]) {
+              midMinY = Math.min(midMinY, tierBoxes[ti].minY);
+              midMaxY = Math.max(midMaxY, tierBoxes[ti].maxY);
+            }
+          }
+          const avgY = (y1 + y2) / 2;
+          const goTop = avgY <= 0;
+          const targetPeakY = goTop
+            ? Math.min(y1, y2, midMinY) - 64 + multiOffset
+            : Math.max(y1, y2, midMaxY) + 64 + multiOffset;
+          const cx = (x1 + x2) / 2;
+          const cy = 2 * targetPeakY - 0.5 * (y1 + y2);
+          pathD = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
+          evalPt = (t) => ({
+            x: (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * cx + t * t * x2,
+            y: (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * cy + t * t * y2,
+          });
+          expandBounds(Math.min(x1, x2), targetPeakY - 18, Math.max(x1, x2), targetPeakY + 18);
+        } else if (multiOffset !== 0 || t1 === t2) {
+          const cx = (x1 + x2) / 2;
+          const cy = (y1 + y2) / 2 + (multiOffset || (y2 >= y1 ? 48 : -48));
+          pathD = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
+          evalPt = (t) => ({
+            x: (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * cx + t * t * x2,
+            y: (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * cy + t * t * y2,
+          });
+        } else {
+          const mx = (x1 + x2) / 2;
+          pathD = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+          evalPt = (t) => {
+            const u = 1 - t;
+            return {
+              x: u * u * u * x1 + 3 * u * u * t * mx + 3 * u * t * t * mx + t * t * t * x2,
+              y: u * u * u * y1 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y2,
+            };
+          };
+        }
       } else {
-        // Smooth arced skip-column or multi-hop branch
-        const cx = (x1 + x2) / 2;
-        const cy = (p1.y + p2.y) / 2 + curveOffset;
-        pathD = `M ${x1} ${p1.y} Q ${cx} ${cy} ${x2} ${p2.y}`;
-        bx = 0.25 * x1 + 0.5 * cx + 0.25 * x2;
-        by = 0.25 * p1.y + 0.5 * cy + 0.25 * p2.y;
+        // Portrait vertical layout: top-to-bottom cubic S-curves & side-routing skip arcs
+        const dir = p2.y >= p1.y ? 1 : -1;
+        const x1 = p1.x, x2 = p2.x;
+        const y1 = p1.y + (e.from === "__client__" ? ER : (NH / 2) * dir);
+        const y2 = p2.y - (e.to === "__internet__" ? ER : (NH / 2) * dir);
+
+        if (tierSpan >= 2 && !isEp) {
+          const lo = Math.min(t1, t2) + 1, hi = Math.max(t1, t2) - 1;
+          let midMinX = Infinity, midMaxX = -Infinity;
+          for (let ti = lo; ti <= hi; ti++) {
+            if (tierBoxes[ti]) {
+              midMinX = Math.min(midMinX, tierBoxes[ti].minX);
+              midMaxX = Math.max(midMaxX, tierBoxes[ti].maxX);
+            }
+          }
+          const goLeft = (x1 + x2) / 2 <= 0;
+          const targetPeakX = goLeft
+            ? Math.min(x1, x2, midMinX) - 52 + multiOffset
+            : Math.max(x1, x2, midMaxX) + 52 + multiOffset;
+          const cx = 2 * targetPeakX - 0.5 * (x1 + x2);
+          const cy = (y1 + y2) / 2;
+          pathD = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
+          evalPt = (t) => ({
+            x: (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * cx + t * t * x2,
+            y: (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * cy + t * t * y2,
+          });
+          expandBounds(targetPeakX - 42, Math.min(y1, y2), targetPeakX + 42, Math.max(y1, y2));
+        } else if (multiOffset !== 0 || t1 === t2) {
+          const cx = (x1 + x2) / 2 + (multiOffset || 52);
+          const cy = (y1 + y2) / 2;
+          pathD = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
+          evalPt = (t) => ({
+            x: (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * cx + t * t * x2,
+            y: (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * cy + t * t * y2,
+          });
+        } else {
+          const my = (y1 + y2) / 2;
+          pathD = `M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}`;
+          evalPt = (t) => {
+            const u = 1 - t;
+            return {
+              x: u * u * u * x1 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x2,
+              y: u * u * u * y1 + 3 * u * u * t * my + 3 * u * t * t * my + t * t * t * y2,
+            };
+          };
+        }
       }
 
       const neutralEdge = topoPal.neutralEdge;
-      const col = e.type === "client" || e.type === "internet" ? neutralEdge : hopColor(e.type, isDark);
+      const col = isEp ? neutralEdge : hopColor(e.type, isDark);
       const isSelected = APP.topoSelected?.kind === "edge" && APP.topoSelected.id === ekey;
-      const sw = isSelected ? 2.5 : (e.type === "wg-tcp" ? 1.9 : 1.65);
+      const sw = isSelected ? 2.8 : (e.type === "wg-tcp" ? 2.0 : 1.75);
       const isDash = e.type === "direct-lan" || e.type === "direct";
 
       edgesSvg += `
         <g data-topo-click="edge" data-topo-id="${esc(ekey)}" style="cursor:pointer;">
-          <path d="${pathD}" fill="none" stroke="transparent" stroke-width="18"/>
-          <path d="${pathD}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-opacity="${e.type === "client" || e.type === "internet" ? 0.55 : 0.26}"/>
-          <path d="${pathD}" fill="none" stroke="${col}" stroke-width="${sw}" class="${e.type === "client" || e.type === "internet" ? "" : "topo-edge-flow"}" ${isDash ? 'stroke-dasharray="4 5"' : ""}/>
+          <path d="${pathD}" fill="none" stroke="transparent" stroke-width="20"/>
+          <path d="${pathD}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-opacity="${isEp ? 0.52 : 0.25}"/>
+          <path d="${pathD}" fill="none" stroke="${col}" stroke-width="${sw}" class="${isEp ? "" : "topo-edge-flow"}" ${isDash ? 'stroke-dasharray="4 5"' : ""}/>
         </g>
       `;
-      if (e.type !== "client" && e.type !== "internet") {
+
+      if (!isEp) {
         const lbl = `${e.type === "wg-tcp" ? "WG·TCP" : e.type === "wg" ? "WG" : e.type === "direct-lan" ? "IX" : "直转"}${e.rtt >= 0 ? ` · ${e.rtt}ms` : ""}`;
-        const bw = Math.max(62, lbl.length * 7.1 + 18);
+        const bw = Math.max(66, lbl.length * 7.6 + 20);
+        let chosen = evalPt(0.5);
+        const candidates = [0.5, 0.37, 0.63, 0.29, 0.71, 0.23, 0.77];
+        let found = false;
+        for (const t of candidates) {
+          const pt = evalPt(t);
+          if (pillFits(pt.x, pt.y, bw)) { chosen = pt; found = true; break; }
+        }
+        if (!found) {
+          for (const dy of [-24, 24, -44, 44]) {
+            if (pillFits(chosen.x, chosen.y + dy, bw)) { chosen = { x: chosen.x, y: chosen.y + dy }; break; }
+          }
+        }
+        placedPills.push({ x1: chosen.x - bw / 2 - 4, y1: chosen.y - 13, x2: chosen.x + bw / 2 + 4, y2: chosen.y + 13 });
+        expandBounds(chosen.x - bw / 2, chosen.y - 13, chosen.x + bw / 2, chosen.y + 13);
+
         pillsSvg += `
           <g data-topo-click="edge" data-topo-id="${esc(ekey)}" style="cursor:pointer;" filter="url(#topo-shadow)">
-            <rect x="${bx - bw / 2}" y="${by - 11}" width="${bw}" height="22" rx="11" fill="url(#topo-pill-glass)" stroke="${isSelected ? selectStroke : col}" stroke-width="${isSelected ? 1.6 : 1.1}"/>
-            <text x="${bx}" y="${by + 3.8}" text-anchor="middle" font-size="10.5" font-weight="600" fill="${col}" font-family="ui-monospace,monospace">${esc(lbl)}</text>
+            <rect x="${(chosen.x - bw / 2).toFixed(1)}" y="${(chosen.y - 12).toFixed(1)}" width="${bw}" height="24" rx="12" fill="url(#topo-pill-glass)" stroke="${isSelected ? selectStroke : col}" stroke-width="${isSelected ? 1.8 : 1.15}"/>
+            <text x="${chosen.x.toFixed(1)}" y="${(chosen.y + 4.2).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="620" fill="${col}" font-family="ui-monospace,monospace">${esc(lbl)}</text>
           </g>
         `;
       }
@@ -1649,24 +1947,24 @@
     // Endpoints: Client & Internet (Enterprise Hardware Glyphs)
     let nodesSvg = `
       <g transform="translate(${pos.__client__.x}, ${pos.__client__.y})" filter="url(#topo-shadow)">
-        <circle r="32" fill="url(#topo-node-glass)" stroke="${outerStroke}" stroke-width="1.15"/>
-        <g transform="translate(-8,-20)" fill="none" stroke="${accentPri}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+        <circle r="${ER}" fill="url(#topo-node-glass)" stroke="${outerStroke}" stroke-width="1.2"/>
+        <g transform="translate(-8,-21)" fill="none" stroke="${accentPri}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <rect x="2" y="2" width="12" height="9" rx="1.5"/><path d="M5 14h6"/>
         </g>
-        <text y="6" text-anchor="middle" font-size="11" font-weight="620" fill="${txtPri}">客户端</text>
-        <text y="19" text-anchor="middle" font-size="9" fill="${txtTer}">Entry</text>
+        <text y="6" text-anchor="middle" font-size="11.5" font-weight="630" fill="${txtPri}">客户端</text>
+        <text y="19" text-anchor="middle" font-size="9.5" fill="${txtTer}">Entry</text>
       </g>
       <g transform="translate(${pos.__internet__.x}, ${pos.__internet__.y})" filter="url(#topo-shadow)">
-        <circle r="32" fill="url(#topo-node-glass)" stroke="${outerStroke}" stroke-width="1.15"/>
-        <g transform="translate(-8,-20)" fill="none" stroke="${accentPri}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+        <circle r="${ER}" fill="url(#topo-node-glass)" stroke="${outerStroke}" stroke-width="1.2"/>
+        <g transform="translate(-8,-21)" fill="none" stroke="${accentPri}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="8" cy="8" r="6.5"/><path d="M1.8 8h12.4M8 1.5a9.5 9.5 0 0 1 0 13M8 1.5a9.5 9.5 0 0 0 0 13"/>
         </g>
-        <text y="6" text-anchor="middle" font-size="11" font-weight="620" fill="${txtPri}">Internet</text>
-        <text y="19" text-anchor="middle" font-size="9" fill="${txtTer}">目标网络</text>
+        <text y="6" text-anchor="middle" font-size="11.5" font-weight="630" fill="${txtPri}">Internet</text>
+        <text y="19" text-anchor="middle" font-size="9.5" fill="${txtTer}">目标网络</text>
       </g>
     `;
 
-    // Enterprise Hardware Node Tiles in SVG
+    // Enterprise Hardware Node Tiles in SVG (Roomy, High-Clarity Typography)
     for (const n of st.nodes) {
       const p = pos[n.name];
       if (!p) continue;
@@ -1679,34 +1977,41 @@
       if (n.exit_ss) tags.push("SS2022");
       if (n.exit_wg) tags.push("WG");
       if (n.exit_wgtcp) tags.push("WG-TCP");
+      const nameMax = vertical ? 11 : 14;
+      const dispName = n.name.length > nameMax ? `${n.name.slice(0, nameMax - 1)}…` : n.name;
       const subTxt = n.pub || (n.lan ? `IX ${n.lan}` : "无公网入口");
       const metaTxt = tags.length ? tags.join(" · ") : `${MODE_LABELS[n.mode]} · ${n.bb_ip}`;
+      const subMax = vertical ? 18 : 22;
+      const metaMax = vertical ? 20 : 25;
 
       nodesSvg += `
-        <g transform="translate(${p.x - 76}, ${p.y - 42})" data-topo-click="node" data-topo-id="${esc(n.name)}" style="cursor:pointer;" filter="url(#topo-shadow)">
-          <rect width="152" height="84" rx="10" fill="url(#topo-node-glass)" stroke="${strokeCol}" stroke-width="${isSelected ? 1.85 : 1.1}"/>
-          <rect x="0.7" y="12" width="3.2" height="60" rx="1.6" fill="${dotCol}"/>
-          <g transform="translate(14,15)" fill="none" stroke="${txtTer}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="0.5" y="1" width="13" height="5" rx="1"/><rect x="0.5" y="8" width="13" height="5" rx="1"/>
-            <circle cx="3.2" cy="3.5" r="0.7" fill="${dotCol}" stroke="none"/><circle cx="3.2" cy="10.5" r="0.7" fill="${dotCol}" stroke="none"/>
+        <g transform="translate(${(p.x - NW / 2).toFixed(1)}, ${(p.y - NH / 2).toFixed(1)})" data-topo-click="node" data-topo-id="${esc(n.name)}" style="cursor:pointer;" filter="url(#topo-shadow)">
+          <rect width="${NW}" height="${NH}" rx="10" fill="url(#topo-node-glass)" stroke="${strokeCol}" stroke-width="${isSelected ? 2.1 : 1.15}"/>
+          <rect x="0.8" y="12" width="3.5" height="${NH - 24}" rx="1.75" fill="${dotCol}"/>
+          <g transform="translate(15,15)" fill="none" stroke="${txtTer}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="0.5" y="1" width="14" height="5.2" rx="1"/><rect x="0.5" y="8.4" width="14" height="5.2" rx="1"/>
+            <circle cx="3.4" cy="3.6" r="0.8" fill="${dotCol}" stroke="none"/><circle cx="3.4" cy="11" r="0.8" fill="${dotCol}" stroke="none"/>
           </g>
-          <text x="34" y="26" font-size="13.5" font-weight="640" fill="${txtPri}">${esc(n.name)}</text>
-          <text x="140" y="25" text-anchor="end" font-size="10.5" fill="${txtTer}" font-family="ui-monospace,monospace">#${n.id}</text>
-          <line x1="14" y1="35" x2="140" y2="35" stroke="${outerStroke}" stroke-opacity="0.45" stroke-width="0.8"/>
-          <text x="14" y="51" font-size="11" fill="${txtTer}" font-family="ui-monospace,monospace">${esc(subTxt.slice(0, 19))}</text>
-          <text x="14" y="70" font-size="10.5" font-weight="580" fill="${tags.length ? accentPri : txtTer}">${esc(metaTxt.slice(0, 22))}</text>
+          <text x="36" y="27" font-size="14" font-weight="650" fill="${txtPri}">${esc(dispName)}</text>
+          <text x="${NW - 13}" y="26" text-anchor="end" font-size="11" fill="${txtTer}" font-family="ui-monospace,monospace">#${n.id}</text>
+          <line x1="14" y1="38" x2="${NW - 13}" y2="38" stroke="${outerStroke}" stroke-opacity="0.5" stroke-width="0.9"/>
+          <text x="15" y="56" font-size="11.8" fill="${txtTer}" font-family="ui-monospace,monospace">${esc(subTxt.slice(0, subMax))}</text>
+          <text x="15" y="${NH - 14}" font-size="11.2" font-weight="600" fill="${tags.length ? accentPri : txtTer}">${esc(metaTxt.slice(0, metaMax))}</text>
         </g>
       `;
     }
 
-    svg.setAttribute("viewBox", "0 0 1000 520");
+    APP.topoBounds = { minX, minY, maxX, maxY };
+    svg.setAttribute("viewBox", `0 0 ${stageW} ${stageH}`);
     svg.innerHTML = `${defsSvg}<g id="topo-viewport">${edgesSvg}${nodesSvg}${pillsSvg}</g>`;
-    applyTopoTransform();
+    if (!APP.topoUserAdjusted) fitTopology();
+    else applyTopoTransform();
 
     $$("[data-topo-click]", svg).forEach((el) => {
       el.addEventListener("click", (ev) => {
         ev.stopPropagation();
         APP.topoSelected = { kind: el.dataset.topoClick, id: el.dataset.topoId };
+        setTopoInspector(true);
         renderTopology();
       });
     });
@@ -1721,8 +2026,8 @@
     const latest = APP.telemetry?.latest || {};
 
     if (!APP.topoSelected) {
-      if (st.nodes.length) APP.topoSelected = { kind: "node", id: st.nodes[0].name };
-      else { box.innerHTML = `<div class="empty-state"><p>暂无节点</p></div>`; return; }
+      box.innerHTML = `<div class="empty-state" style="padding:32px 12px;"><p>点击拓扑中的任意节点或链路连线查看详细信息</p></div>`;
+      return;
     }
 
     if (APP.topoSelected.kind === "node") {
@@ -2809,9 +3114,10 @@
             </thead>
             <tbody>
               ${st.nodes.map((n) => {
-                const badge = n.sync_state === "synced" ? `<span class="pill green">已同步</span>`
-                  : n.sync_state === "pending" ? `<span class="pill amber">有改动待同步</span>`
-                    : `<span class="pill red">从未部署</span>`;
+                const badge = n.sync_state === "synced" ? `<span class="pill green"><span class="dot green"></span>已同步</span>`
+                  : n.sync_state === "syncing" ? `<span class="pill blue"><span class="dot green pulse"></span>被控端拉取中</span>`
+                    : n.sync_state === "pending" ? `<span class="pill amber">有改动待同步</span>`
+                      : `<span class="pill red">从未部署</span>`;
                 return `
                   <tr>
                     <td data-mobile="head"><div><strong>${esc(n.name)}</strong> <span class="mono muted">${esc(n.pub || n.lan || "")}</span></div></td>
@@ -3200,9 +3506,13 @@
       if (e.key === "Escape") {
         if (APP.drawerOpen) closeDrawer();
         if (APP.mobileMenuOpen) closeMobileMenu();
+        if (APP.route === "topology" && APP.topoInspectorOpen) setTopoInspector(false);
       }
     });
-    window.addEventListener("resize", () => { if (APP.route === "dashboard") drawTrafficChart(); });
+    window.addEventListener("resize", () => {
+      if (APP.route === "dashboard") drawTrafficChart();
+      if (APP.route === "topology") { APP.topoUserAdjusted = false; renderTopology(); }
+    });
 
     // Login form
     $("#login-form").addEventListener("submit", async (e) => {

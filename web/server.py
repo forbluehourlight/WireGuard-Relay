@@ -309,20 +309,177 @@ class WgrStore:
         self.wgr_bin = wgr_bin
         self.demo = demo
         self.lock = threading.RLock()
+        self._sync_cache: tuple[tuple[Any, ...], dict[str, str]] | None = None
         for sub in ("nodes", "chains", "clients", "forwards", "links", "state", "output"):
             (self.ctl / sub).mkdir(parents=True, exist_ok=True)
 
+    def invalidate_sync_cache(self) -> None:
+        with self.lock:
+            self._sync_cache = None
+
     def mark_dirty(self) -> None:
-        (self.ctl / "state").mkdir(parents=True, exist_ok=True)
-        (self.ctl / "state" / "dirty").touch()
+        st_dir = self.ctl / "state"
+        st_dir.mkdir(parents=True, exist_ok=True)
+        dirty_p = st_dir / "dirty"
+        max_hash_m = 0.0
+        for hf in st_dir.glob("*.hash"):
+            try:
+                max_hash_m = max(max_hash_m, hf.stat().st_mtime)
+            except OSError:
+                pass
+        dirty_p.touch()
+        now = time.time()
+        target_t = max(now, max_hash_m + 0.05)
+        try:
+            os.utime(dirty_p, (target_t, target_t))
+        except OSError:
+            pass
+        self._sync_cache = None
 
     def clear_dirty(self) -> None:
         p = self.ctl / "state" / "dirty"
         if p.exists():
             p.unlink(missing_ok=True)
+        self._sync_cache = None
 
     def is_dirty(self) -> bool:
         return (self.ctl / "state" / "dirty").exists()
+
+    def _sync_fingerprint(self) -> tuple[Any, ...]:
+        items: list[tuple[str, int, int]] = []
+        for sub in ("nodes", "chains", "clients", "forwards", "links", "state"):
+            d = self.ctl / sub
+            if not d.is_dir():
+                continue
+            for f in sorted(d.iterdir(), key=lambda x: x.name):
+                if not f.is_file():
+                    continue
+                try:
+                    st = f.stat()
+                    items.append((f"{sub}/{f.name}", st.st_mtime_ns, st.st_size))
+                except OSError:
+                    pass
+        srv_env = self.ctl / "server.env"
+        if srv_env.is_file():
+            try:
+                st = srv_env.stat()
+                items.append(("server.env", st.st_mtime_ns, st.st_size))
+            except OSError:
+                pass
+        sdir = self.ctl / "serve" / "s"
+        if sdir.is_dir():
+            for f in sorted(sdir.iterdir(), key=lambda x: x.name):
+                if not f.is_file():
+                    continue
+                try:
+                    st = f.stat()
+                    items.append((f"serve/s/{f.name}", st.st_mtime_ns, st.st_size))
+                except OSError:
+                    pass
+        return tuple(items)
+
+    def _agent_applied_info(self, nd: dict[str, str]) -> tuple[str, int] | None:
+        key = nd.get("N_AGENT_KEY", "")
+        if not key:
+            return None
+        sf = self.ctl / "serve" / "s" / agent_id(key)
+        if not sf.is_file():
+            return None
+        try:
+            plain = unseal_text(key, sf.read_bytes())
+        except OSError:
+            return None
+        if not plain:
+            return None
+        for ln in plain.splitlines():
+            parts = ln.split()
+            if len(parts) >= 4 and parts[0] == "AGENT":
+                rc = int(parts[2]) if parts[2].lstrip("-").isdigit() else 1
+                return parts[3], rc
+        return None
+
+    def compute_sync_states(self, nv: dict[str, dict[str, str]]) -> dict[str, str]:
+        """Compute accurate per-node sync state: synced | syncing | pending | never."""
+        if not nv:
+            return {}
+        fp = self._sync_fingerprint()
+        if self._sync_cache is not None and self._sync_cache[0] == fp:
+            return dict(self._sync_cache[1])
+
+        states: dict[str, str] = {}
+        # 1) Authoritative bundle-hash check via wgr _sync_states (production)
+        if not self.demo and self.wgr_bin.is_file():
+            try:
+                proc = subprocess.run(
+                    [str(self.wgr_bin), "_sync_states"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    parsed: dict[str, str] = {}
+                    for ln in proc.stdout.splitlines():
+                        parts = ln.strip().split()
+                        if len(parts) == 2 and parts[0] in nv and parts[1] in ("synced", "pending", "never"):
+                            parsed[parts[0]] = parts[1]
+                    if len(parsed) == len(nv):
+                        states = parsed
+            except Exception:
+                states = {}
+
+        # 2) Timestamp-based per-node fallback (demo mode or older wgr.sh without _sync_states)
+        if not states:
+            dirty_p = self.ctl / "state" / "dirty"
+            dirty_m = 0.0
+            if dirty_p.is_file():
+                try:
+                    dirty_m = dirty_p.stat().st_mtime
+                except OSError:
+                    dirty_m = 0.0
+            for nname in nv:
+                hf = self.ctl / "state" / f"{nname}.hash"
+                if not hf.is_file():
+                    states[nname] = "never"
+                elif dirty_m > 0.0:
+                    try:
+                        hm = hf.stat().st_mtime
+                        states[nname] = "pending" if hm < dirty_m else "synced"
+                    except OSError:
+                        states[nname] = "pending"
+                else:
+                    states[nname] = "synced"
+
+        # 3) Refine agent nodes: distinguish "published, waiting for agent pull" (syncing) vs applied (synced)
+        if not self.demo:
+            for nname, nd in nv.items():
+                if nd.get("N_MODE") != "agent" or states.get(nname) != "synced":
+                    continue
+                hf = self.ctl / "state" / f"{nname}.hash"
+                try:
+                    pub_h = hf.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    continue
+                if not pub_h:
+                    continue
+                info = self._agent_applied_info(nd)
+                if info is None:
+                    states[nname] = "syncing"
+                else:
+                    applied_h, rc = info
+                    if applied_h != pub_h:
+                        states[nname] = "syncing"
+                    elif rc != 0:
+                        states[nname] = "pending"
+
+        # Auto-heal stale global dirty marker when every node is synced/syncing
+        if self.is_dirty() and all(s in ("synced", "syncing") for s in states.values()):
+            p = self.ctl / "state" / "dirty"
+            p.unlink(missing_ok=True)
+            fp = self._sync_fingerprint()
+
+        self._sync_cache = (fp, dict(states))
+        return states
 
     def load_nodes(self) -> dict[str, dict[str, str]]:
         nodes: dict[str, dict[str, str]] = {}
@@ -1360,16 +1517,11 @@ class WgrStore:
             forwards = self.load_forwards()
             srv_env = self.load_server_env()
 
+            sync_states = self.compute_sync_states(nv)
             nodes_out: list[dict[str, Any]] = []
             fw_by_node: dict[str, list[dict[str, str]]] = {}
             for nname, nd in nv.items():
-                hfile = self.ctl / "state" / f"{nname}.hash"
-                if not hfile.is_file():
-                    sync_state = "never"
-                elif self.is_dirty():
-                    sync_state = "pending"
-                else:
-                    sync_state = "synced"
+                sync_state = sync_states.get(nname, "never")
                 fw_by_node[nname] = self.fw_ports_for_node(nv, cv, errs, forwards, srv_env, nname)
                 nodes_out.append({
                     "name": nname,
@@ -1466,7 +1618,7 @@ class WgrStore:
                 "version": VERSION,
                 "hostname": "demo-controller" if self.demo else socket.gethostname(),
                 "demo": self.demo,
-                "dirty": self.is_dirty(),
+                "dirty": any(s in ("pending", "never") for s in sync_states.values()),
                 "server": {
                     "enabled": bool(srv_env.get("SRV_HOST") and srv_env.get("SRV_PORT")),
                     "host": srv_env.get("SRV_HOST", ""),
@@ -2344,6 +2496,21 @@ class JobManager:
                     return
 
             rc = self._stream_cmd(jid, cmd, env)
+            if kind == "deploy":
+                dirty_p = self.store.ctl / "state" / "dirty"
+                dirty_m = dirty_p.stat().st_mtime if dirty_p.is_file() else 0.0
+                target_n = sanitize_val(params.get("node", ""))
+                if rc == 0 and target_n:
+                    hf = self.store.ctl / "state" / f"{target_n}.hash"
+                    if hf.is_file():
+                        t = max(time.time(), dirty_m + 0.05)
+                        try:
+                            os.utime(hf, (t, t))
+                        except OSError:
+                            pass
+                elif rc == 0 and not target_n:
+                    self.store.clear_dirty()
+                self.store.invalidate_sync_cache()
             self._finish(jid, rc)
         except Exception as exc:
             self._append(jid, f"[✗] 执行异常: {exc}")
@@ -2381,10 +2548,19 @@ class JobManager:
             for ln in lines:
                 self._append(jid, ln)
                 time.sleep(0.28)
+            dirty_p = self.store.ctl / "state" / "dirty"
+            dirty_m = dirty_p.stat().st_mtime if dirty_p.is_file() else 0.0
+            t = max(time.time(), dirty_m + 0.05)
             for n in targets:
-                (self.store.ctl / "state" / f"{n}.hash").write_text(secrets.token_hex(6), encoding="utf-8")
+                hf = self.store.ctl / "state" / f"{n}.hash"
+                hf.write_text(secrets.token_hex(6), encoding="utf-8")
+                try:
+                    os.utime(hf, (t, t))
+                except OSError:
+                    pass
             if not target:
                 self.store.clear_dirty()
+            self.store.invalidate_sync_cache()
             self._finish(jid, 0)
             return
 

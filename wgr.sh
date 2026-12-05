@@ -2352,6 +2352,13 @@ node_sync_state() { # 输出: synced | pending | never
   elif [ "$(cat "$CTL/state/$n.hash")" = "$h" ]; then echo synced
   else echo pending; fi
 }
+sync_dirty_flag() { # 若全部节点均已同步，自动清除全局 dirty 标记
+  local n
+  for n in "${NODES[@]}"; do
+    [ "$(node_sync_state "$n")" = synced ] || return 0
+  done
+  rm -f "$CTL/state/dirty"
+}
 
 # ============================================================
 #  控制端：SSH / 远程执行
@@ -2581,7 +2588,7 @@ deploy_all() {
   [ ${#ok_n[@]} -gt 0 ] && ok "成功: ${ok_n[*]}"
   [ ${#fail_n[@]} -gt 0 ] && err "失败: ${fail_n[*]}"
   write_outputs
-  [ ${#fail_n[@]} -eq 0 ] && rm -f "$CTL/state/dirty"
+  if [ ${#fail_n[@]} -eq 0 ]; then rm -f "$CTL/state/dirty"; else sync_dirty_flag; fi
   [ ${#fail_n[@]} -eq 0 ]
 }
 
@@ -6399,9 +6406,21 @@ main() {
     help|-h|--help) usage ;;
     status)  ctl_prepare; if [ "${2:-}" = --once ]; then dashboard 5 1; else dashboard "${2:-5}"; fi ;;
     deploy)  ctl_prepare; load_all
-             if [ -n "${2:-}" ]; then node_exists "$2" || die "节点 $2 不存在"; deploy_node "$2"
-             else deploy_all && rm -f "$CTL/state/dirty"; fi
-             load_all; write_outputs ;;
+             _rc=0
+             if [ -n "${2:-}" ]; then
+               node_exists "$2" || die "节点 $2 不存在"
+               deploy_node "$2" || _rc=$?
+               sync_dirty_flag
+             else
+               deploy_all || _rc=$?
+               if [ "$_rc" = 0 ]; then rm -f "$CTL/state/dirty"; else sync_dirty_flag; fi
+             fi
+             load_all; write_outputs
+             exit "$_rc" ;;
+    _sync_states) ctl_prepare; load_all
+             for n in "${NODES[@]}"; do
+               printf '%s %s\n' "$n" "$(node_sync_state "$n")"
+             done ;;
     surge)   ctl_prepare; load_all
              case ${2:-} in
                "") surge_full ;;
