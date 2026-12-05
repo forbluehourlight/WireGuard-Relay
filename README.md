@@ -7,7 +7,8 @@
 - 🎭 **WireGuard-TCP 伪装协议（FakeTCP / Phantun，v1.5）**：把 WireGuard 的 UDP 流量伪装成标准 TCP 流量（完整三次握手、无状态 FakeTCP，**彻底规避 TCP-over-TCP 熔断**），支持作为**机器间组网骨干隧道（`══WG·TCP══►`）**与**落地机接入协议（`WG-TCP`）**，轻松穿透运营商针对 UDP 的封锁与 QoS 限速。
 - 🛡️ **每台机器单独决定是否部署 WireGuard**：不支持 WireGuard 的 OpenVZ/LXC 机器可以只做 iptables 转发；**没有公网入口的 IX/NAT 机器**会自动用 WireGuard / WG-TCP 主动连出去，照样能当中转。
 - 📱 **自动生成 Surge 配置与分享链接**：落地机可提供 **WireGuard（Surge 原生）**、**WireGuard-TCP 伪装落地（FakeTCP，v1.5）**、**Shadowsocks 2022** 与 **Snell（v4 / v5 / v6，v1.3）**（支持任意组合），脚本直接输出 `wireguard://`、`ss://` 与 Snell 原生导入行（含二维码与 Base64 订阅）、Surge 节点片段、完整 Surge 配置文件、标准 WireGuard `.conf` 配置以及 `phantun_client` 客户端接入指南。
-- 📊 **可视化状态面板**：实时查看每台机器在线状态、负载、WireGuard / WG-TCP 握手、每一跳延迟、每条链路的累计流量和实时速率、每个客户端的连接状态。
+- 🖥️ **Web 可视化控制面板（v1.6）**：运行在控制端 VPS 上的浏览器控制台，参考 **Ubiquiti UniFi Network** 与 **Surge for macOS** 视觉设计（浅色 / Pro 深色双主题），零外部依赖（纯 Python 3 标准库 + 离线前端 + 本地 SVG 二维码），支持全网/单链路实时吞吐波形图、可缩放交互拓扑画布、节点/链路/转发/客户端全功能可视化编排、在线实测诊断与 BBR 调优；默认仅监听 `127.0.0.1`（SSH 隧道零公网暴露），远程模式自动启用 ECDSA HTTPS + PBKDF2 密码 + 防爆破保护。
+- 📊 **终端状态面板**：实时查看每台机器在线状态、负载、WireGuard / WG-TCP 握手、每一跳延迟、每条链路的累计流量和实时速率、每个客户端的连接状态。
 - 🔌 **无需 SSH 也能集中控制（v1.1 / v1.2）**：被控端只需执行**一次**控制端给出的接入命令，之后控制端的所有修改 30 秒内自动同步，状态实时回传；脚本、配置、shadowsocks-rust / snell-server / Phantun 全部由控制端提供，**被控端完全不需要访问 GitHub**。
 - 🌉 **专为无公网 IP 的 IX 机器深度优化（v1.2）**：即使 IX 机只能从前置机（如腾讯云 BGP）SSH 登录、且连控制端也无法直连，也支持**经前置机内网中转接入控制端**、**SSH 跳板机（ProxyJump）**、**前置机一键离线 SSH 推送**以及 **IX 内网直转 / 内网 WireGuard**。
 - 🩺 **链路实测 + 故障诊断（v1.1）**：从控制端模拟 Surge 真实走完整条链路，失败时自动定位到「哪台机器、哪个端口、哪个方向」没放行。
@@ -46,7 +47,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-R
   9) 拓扑总览
   10) 普通端口转发（单机 iptables 转发 / DDNS）
   11) BBR 智能调优（内核/BDP 诊断 · 上下行实测优选 · 回滚）
-  12) 工具箱（接入服务 · 无 GitHub 部署 · 卸载 · 更新）
+  12) Web 可视化控制面板（浏览器实时流量图 · 拓扑 · 全功能管理）
+  13) 工具箱（接入服务 · 无 GitHub 部署 · 卸载 · 更新）
 ```
 
 ---
@@ -387,6 +389,28 @@ Snell 落地生成的片段示例（支持 v4 / v5 / v6，v4/v5 可选 `obfs=htt
 
 ---
 
+## Web 可视化控制面板（v1.6）
+
+主菜单 `12` 或命令行 `wgr web` 可在控制端 VPS 上一键启用浏览器可视化控制面板：
+
+- **设计语言**：融合 **Ubiquiti UniFi Network** 精密遥测与 **Surge for macOS** 通透排版，默认浅色模式、一键切换深色模式，全套等宽数字排版（`tabular-nums`）确保实时速率与延迟刷新零抖动。
+- **零外部依赖**：后端纯 Python 3 标准库（`web/server.py`），前端无任何外链 CDN（内置 HiDPI Canvas 实时吞吐波形图、可缩放交互 SVG 网络拓扑与检查器、纯 JS 离线 SVG 二维码生成器），国内 VPS 与内网环境同样秒开。
+- **全功能可视化覆盖**：
+  - **实时概览**：全网 / 单链路 1 分钟 / 10 分钟 / 1 小时实时上下行吞吐波形、骨干隧道握手与 RTT、活跃链路监控、节点硬件健康与 BBR 状态。
+  - **交互网络拓扑**：自动分层（客户端 → 入口 → IX/中转 → 落地 → 互联网），按协议区分动态流向连线（`WG·TCP` 紫 / `WG` 绿 / `IX` 琥珀 / `直转` 青）与实测 RTT 标签，支持滚轮缩放、拖拽与右侧对象检查器。
+  - **可视化编排与导出**：节点增删改（SSH / 被控端 / 手动 / 本机 + Snell v4·v5·v6 / SS2022 / WG / WG-TCP）、多跳链路路径构建器（自动校验跳可行性）、WireGuard 多设备客户端管理、普通端口转发、Surge 配置 / 分享链接 / Base64 订阅 / 离线 SVG 二维码与 `phantun_client` 接入指南一键导出。
+  - **在线运维与调优**：实时流式部署日志、云防火墙安全组放行清单、全链路实测诊断、BBR 智能调优与实测优选、控制端配置 `.tar.gz` 一键备份。
+- **安全架构**：
+  - **默认仅监听 `127.0.0.1:37830`**（公网零端口暴露），在本地电脑执行向导输出的 SSH 隧道命令即可安全访问：
+    ```bash
+    ssh -N -L 37830:127.0.0.1:37830 root@<控制端IP>
+    # 然后浏览器打开 http://127.0.0.1:37830
+    ```
+  - **可选远程访问模式（`0.0.0.0`）**：自动生成 ECDSA P-256 HTTPS 证书强制 TLS 加密，配合 PBKDF2-SHA256 密码哈希、HttpOnly + SameSite=Strict HMAC 会话 Cookie、CSRF 校验头与单 IP 连续输错自动锁定。
+  - **本地零侵入体验（演示模式）**：克隆仓库后无需 root 或 VPS，直接运行 `python3 web/server.py --demo` 即可在 `http://127.0.0.1:37830` 体验 4 节点模拟实时流量与全部面板功能（默认密码 `demo`）。
+
+---
+
 ## 命令行
 
 ```text
@@ -403,6 +427,7 @@ wgr check           本机自检（任意节点）
 wgr join <地址> <密钥>  被控端接入控制端（无需 SSH）
 wgr sync            被控端立即从控制端同步
 wgr bbr [命令]          BBR 智能调优：status | auto [节点] | bench [节点A] [节点B|--public] | profile <节点> <方案> | rollback [节点]
+wgr web [命令]          Web 可视化控制面板：setup | start | stop | restart | status | passwd | update
 wgr update          更新脚本
 wgr uninstall       卸载本机（含控制端数据）
 ```
@@ -436,6 +461,7 @@ wgr uninstall       卸载本机（含控制端数据）
 | `wgr-pt-*.service` | WireGuard-TCP 伪装服务（Phantun：`/usr/local/bin/phantun_{server,client}`，TUN `wgp0`/`wgp1`/`wgpc*`） |
 | `/etc/sysctl.d/99-zz-wgrelay-bbr.conf` | BBR 智能调优持久化配置（原始备份位于 `/etc/wgrelay/bbr.backup`） |
 | `wgrelay-server.service` | 控制端接入服务（被控端拉取配置、上报状态） |
+| `wgrelay-web.service` / `/etc/wgrelay/ctl/web/` | Web 可视化控制面板服务、前端与后端资源（配置位于 `ctl/web.env`，HTTPS 证书位于 `ctl/web-{cert,key}.pem`） |
 | `wgrelay-agent.timer` / `/etc/wgrelay/agent.env` | 被控端：每 30 秒同步一次 / 接入信息 |
 
 iptables 规则全部位于独立的自定义链 `WGR_PRE / WGR_POST / WGR_FWD / WGR_IN / WGR_MSS` 中，不影响你已有的规则，卸载时完整清除。

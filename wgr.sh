@@ -8,7 +8,7 @@
 #  用法:  bash <(curl -fsSL https://raw.githubusercontent.com/forbluehourlight/WireGuard-Relay/main/wgr.sh)
 #  安装后直接输入  wgr  即可打开菜单
 #
-VERSION="1.5.0"
+VERSION="1.6.0"
 REPO="forbluehourlight/WireGuard-Relay"
 RAW_URL="${WGR_RAW_URL:-https://raw.githubusercontent.com/${REPO}/main/wgr.sh}"
 GH_PROXY="${WGR_GH_PROXY:-}"          # 可选: GitHub 加速前缀, 例如 https://ghfast.top/
@@ -29,6 +29,9 @@ SNELL_V6_VER=v6.0.0
 MARK="# managed-by: wgrelay"
 AGENT_ENV=$BASE/agent.env             # 被控端（无需 SSH）接入信息
 SRV_PORT_DEFAULT=37820                # 控制端接入服务默认端口（TCP）
+WEB_DIR=$CTL/web                      # Web 可视化控制面板前端与服务端文件
+WEB_ENV=$CTL/web.env                  # Web 控制面板配置与密码哈希
+WEB_PORT_DEFAULT=37830                # Web 控制面板默认监听端口
 BBR_CONF=/etc/sysctl.d/99-zz-wgrelay-bbr.conf
 BBR_BAK=$BASE/bbr.backup
 BBR_BENCH_PORT=37891                  # BBR 节点间测速临时端口（测完自动关闭）
@@ -1013,8 +1016,10 @@ uninstall_local() { # uninstall_local [all]
   systemctl daemon-reload 2>/dev/null
   rm -rf "$NODE_DIR" "$BASE/run" "$BASE/ss.json" "$BASE/snell.conf" "$BBR_BAK" "$AGENT_ENV"
   if [ "${1:-}" = all ]; then
-    systemctl disable --now wgrelay-server.service >/dev/null 2>&1
-    rm -f /etc/systemd/system/wgrelay-server.service; systemctl daemon-reload 2>/dev/null
+    systemctl disable --now wgrelay-server.service wgrelay-web.service >/dev/null 2>&1
+    web_fw_close 2>/dev/null || true
+    rm -f /etc/systemd/system/wgrelay-server.service /etc/systemd/system/wgrelay-web.service
+    systemctl daemon-reload 2>/dev/null
     rm -rf "$BASE" /usr/local/bin/ssserver /usr/local/bin/snell-server /usr/local/bin/snell-server-v4 /usr/local/bin/snell-server-v5 /usr/local/bin/snell-server-v6 /usr/local/bin/phantun_server /usr/local/bin/phantun_client "$BIN"
     ok "已彻底卸载 WireGuard-Relay（含控制端数据与脚本）"
   else
@@ -3013,6 +3018,11 @@ fw_ports() { # fw_ports 节点 -> 每行: 协议 端口 说明
     awk '{p=toupper($1); if(p=="BOTH")p="TCP+UDP"; print p, $2, "普通转发 → " $3 ":" $4}' "$CTL/forwards/$X.list"
   fi
   if [ "${NV[$X.N_MODE]}" = local ] && srv_enabled; then echo "TCP $SRV_PORT 控制端接入服务（被控端拉取配置）"; fi
+  if [ "${NV[$X.N_MODE]}" = local ] && web_enabled; then
+    if [ "$WEB_HOST" != "127.0.0.1" ] && [ "$WEB_HOST" != "::1" ]; then
+      echo "TCP $WEB_PORT Web 可视化控制面板（HTTPS 远程访问，建议限制来源 IP）"
+    fi
+  fi
   if [ "${NV[$X.N_MODE]}" != local ] && srv_enabled; then
     local m rp; declare -A rby=()
     for m in "${NODES[@]}"; do
@@ -5456,6 +5466,324 @@ menu_bbr_local() { # 节点端独立 BBR 调优子菜单
 }
 
 # ============================================================
+#  Web 可视化控制面板（浏览器实时流量图 · 拓扑 · 全功能控制台）
+# ============================================================
+web_load() {
+  WEB_HOST=""; WEB_PORT=""; WEB_TLS=""; WEB_PASS_HASH=""; WEB_SECRET=""
+  [ -f "$WEB_ENV" ] && . "$WEB_ENV"
+}
+web_enabled() { web_load; [ -n "$WEB_PORT" ] && [ -n "$WEB_PASS_HASH" ]; }
+
+web_raw_urls() { # web_raw_urls web/server.py -> 多镜像下载地址
+  local rel=$1
+  local p="$REPO/main/$rel"
+  [ -n "$GH_PROXY" ] && echo "${GH_PROXY}https://raw.githubusercontent.com/$p"
+  echo "https://raw.githubusercontent.com/$p"
+  echo "https://fastly.jsdelivr.net/gh/$REPO@main/$rel"
+  echo "https://gcore.jsdelivr.net/gh/$REPO@main/$rel"
+  echo "https://cdn.jsdelivr.net/gh/$REPO@main/$rel"
+  echo "https://ghfast.top/https://raw.githubusercontent.com/$p"
+  echo "https://gh-proxy.com/https://raw.githubusercontent.com/$p"
+}
+
+web_fetch_files() { # 同步 web/{server.py,index.html,styles.css,app.js} 到 $WEB_DIR
+  mkdir -p "$WEB_DIR"
+  chmod 700 "$WEB_DIR"
+  local self_dir="" f src u tmp
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    self_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
+  fi
+  if [ -n "$self_dir" ] && [ -f "$self_dir/web/server.py" ] && [ -f "$self_dir/web/index.html" ] \
+     && [ -f "$self_dir/web/styles.css" ] && [ -f "$self_dir/web/app.js" ]; then
+    for f in server.py index.html styles.css app.js; do
+      install -m 644 "$self_dir/web/$f" "$WEB_DIR/$f"
+    done
+    chmod 700 "$WEB_DIR/server.py"
+    return 0
+  fi
+
+  info "正在下载 Web 控制面板资源到 $WEB_DIR..."
+  tmp=$(mktemp -d)
+  for f in server.py index.html styles.css app.js; do
+    local ok_f=0
+    for u in $(web_raw_urls "web/$f" | awk '!x[$0]++'); do
+      if curl -fsSL --connect-timeout 8 --max-time 60 "$u" -o "$tmp/$f" 2>/dev/null && [ -s "$tmp/$f" ]; then
+        if [ "$f" = server.py ]; then
+          python3 -m py_compile "$tmp/$f" 2>/dev/null || continue
+        elif [ "$f" = index.html ]; then
+          grep -q "WireGuard-Relay" "$tmp/$f" || continue
+        fi
+        ok_f=1; break
+      fi
+    done
+    if [ "$ok_f" != 1 ]; then
+      rm -rf "$tmp"
+      err "下载 web/$f 失败（可设置 WGR_GH_PROXY 加速前缀后重试）"
+      return 1
+    fi
+  done
+  for f in server.py index.html styles.css app.js; do
+    install -m 644 "$tmp/$f" "$WEB_DIR/$f"
+  done
+  chmod 700 "$WEB_DIR/server.py"
+  rm -rf "$tmp"
+  ok "已安装 Web 控制面板资源（$WEB_DIR）"
+}
+
+web_hash_pass() {
+  WGR_WEB_PW="$1" python3 - <<'PY'
+import hashlib, os, secrets
+pw = os.environ["WGR_WEB_PW"].encode("utf-8")
+salt = secrets.token_hex(16)
+dk = hashlib.pbkdf2_hmac("sha256", pw, bytes.fromhex(salt), 200000)
+print(f"pbkdf2_sha256$200000${salt}${dk.hex()}")
+PY
+}
+
+web_ensure_tls() { # 自动生成 ECDSA P-256 自签名 HTTPS 证书
+  local cert="$CTL/web-cert.pem" key="$CTL/web-key.pem"
+  if [ -s "$cert" ] && [ -s "$key" ]; then return 0; fi
+  local pub="" san="IP:127.0.0.1,DNS:localhost"
+  pub=$(detect_pub_local 2>/dev/null || true)
+  if [ -n "$pub" ]; then
+    if is_ipv4 "$pub"; then san+=",IP:$pub"; else san+=",DNS:$pub"; fi
+  fi
+  info "正在生成 ECDSA P-256 HTTPS 证书（$cert）..."
+  openssl ecparam -name prime256v1 -genkey -noout -out "$key" 2>/dev/null || return 1
+  if ! openssl req -new -x509 -key "$key" -out "$cert" -days 3650 \
+       -subj "/CN=wgr-panel" -addext "subjectAltName=$san" 2>/dev/null; then
+    openssl req -new -x509 -key "$key" -out "$cert" -days 3650 -subj "/CN=wgr-panel" 2>/dev/null || return 1
+  fi
+  chmod 600 "$key" "$cert"
+}
+
+web_fw_close() { # 清理旧的 Web 防火墙规则
+  local p="${1:-}"
+  if [ -z "$p" ]; then
+    web_load; p="${WEB_PORT:-}"
+  fi
+  [ -n "$p" ] || return 0
+  while iptables -w -D INPUT -p tcp --dport "$p" -m comment --comment wgr-web -j ACCEPT 2>/dev/null; do :; done
+  if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
+    firewall-cmd -q --remove-port="$p/tcp" 2>/dev/null || true
+    firewall-cmd -q --permanent --remove-port="$p/tcp" 2>/dev/null || true
+  fi
+  return 0
+}
+
+web_fw() { # 仅在非 127.0.0.1 监听时放行本机端口（ExecStartPre 调用）
+  web_load
+  [ -n "$WEB_PORT" ] || return 0
+  if [ "$WEB_HOST" = "127.0.0.1" ] || [ "$WEB_HOST" = "::1" ]; then
+    web_fw_close "$WEB_PORT"
+    return 0
+  fi
+  if ! iptables -w -C INPUT -p tcp --dport "$WEB_PORT" -m comment --comment wgr-web -j ACCEPT 2>/dev/null; then
+    iptables -w -I INPUT 1 -p tcp --dport "$WEB_PORT" -m comment --comment wgr-web -j ACCEPT 2>/dev/null || true
+  fi
+  if has firewall-cmd && systemctl is-active -q firewalld 2>/dev/null; then
+    firewall-cmd -q --add-port="$WEB_PORT/tcp" 2>/dev/null || true
+    firewall-cmd -q --permanent --add-port="$WEB_PORT/tcp" 2>/dev/null || true
+  fi
+  return 0
+}
+
+web_access_info() {
+  web_load
+  local pub="" ln=""
+  ln=$(local_node 2>/dev/null || true)
+  if [ -n "$ln" ] && [ -n "${NV[$ln.N_PUB]:-}" ]; then
+    pub="${NV[$ln.N_PUB]}"
+  else
+    pub=$(detect_pub_local 2>/dev/null || true)
+  fi
+  pub=${pub:-"<此VPS公网IP>"}
+  echo
+  if [ "$WEB_HOST" = "127.0.0.1" ] || [ "$WEB_HOST" = "::1" ]; then
+    ok "Web 控制面板已运行（仅本机环回监听 ${BLD}127.0.0.1:${WEB_PORT}${RST}，公网零暴露）"
+    echo
+    echo "  ${BLD}在您的电脑终端执行 SSH 隧道命令：${RST}"
+    echo "    ${GRN}ssh -N -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} root@${pub}${RST}"
+    echo "  ${BLD}然后用浏览器打开：${RST}"
+    echo "    ${CYN}http://127.0.0.1:${WEB_PORT}${RST}"
+  else
+    local scheme="http"
+    [ "$WEB_TLS" = "1" ] && scheme="https"
+    ok "Web 控制面板已运行：${CYN}${scheme}://${pub}:${WEB_PORT}${RST}"
+    if [ "$WEB_TLS" = "1" ]; then
+      info "已启用自签名 HTTPS (ECDSA P-256) 加密传输，首次访问请在浏览器点击「继续访问」。"
+    fi
+    warn "请在控制端云防火墙/安全组放行 ${BLD}TCP ${WEB_PORT}${RST}（强烈建议在安全组仅放行您自己的常用 IP）。"
+  fi
+}
+
+web_start() {
+  web_load
+  if [ -z "$WEB_PORT" ] || [ -z "$WEB_PASS_HASH" ]; then
+    err "尚未配置 Web 控制面板，请先运行设置向导"; return 1
+  fi
+  need_cmds python3:python3 openssl:openssl curl:curl || return 1
+  if [ ! -f "$WEB_DIR/server.py" ] || [ ! -f "$WEB_DIR/app.js" ]; then
+    web_fetch_files || return 1
+  fi
+  local tls_args="" probe_proto="http"
+  if [ "$WEB_TLS" = "1" ]; then
+    web_ensure_tls || { err "生成 HTTPS 证书失败"; return 1; }
+    tls_args=" --tls-cert $CTL/web-cert.pem --tls-key $CTL/web-key.pem"
+    probe_proto="https"
+  fi
+  cat > /etc/systemd/system/wgrelay-web.service <<EOF
+$MARK
+[Unit]
+Description=WireGuard-Relay Web Control Panel (${WEB_HOST}:${WEB_PORT})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStartPre=-$BIN _webfw
+ExecStart=/usr/bin/env python3 $WEB_DIR/server.py --host ${WEB_HOST} --port ${WEB_PORT} --ctl $CTL --bin $BIN --web-dir $WEB_DIR --env $WEB_ENV${tls_args}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable wgrelay-web >/dev/null 2>&1
+  systemctl restart wgrelay-web
+  local i ok_h=0
+  for i in 1 2 3 4 5; do
+    if curl -ksSf --max-time 2 "${probe_proto}://127.0.0.1:${WEB_PORT}/api/health" >/dev/null 2>&1; then
+      ok_h=1; break
+    fi
+    sleep 1
+  done
+  if [ "$ok_h" = 1 ]; then
+    web_access_info
+  else
+    err "Web 控制面板启动失败，最近日志："
+    journalctl -u wgrelay-web -n 20 --no-pager 2>/dev/null
+    return 1
+  fi
+}
+
+web_stop() {
+  web_load
+  systemctl disable --now wgrelay-web.service >/dev/null 2>&1 || true
+  web_fw_close "${WEB_PORT:-}"
+  ok "已停止 Web 控制面板并关闭端口放行"
+}
+
+web_setup() {
+  title "配置 Web 可视化控制面板"
+  cat <<EOF
+  控制面板直接运行在本控制端 VPS 上，零外部依赖（纯 Python 3 标准库 + 离线前端），
+  提供 Ubiquiti / Surge 风格的实时流量波形、交互拓扑、节点/链路/转发管理、二维码导出与 BBR 调优。
+
+  ${BLD}请选择监听方式：${RST}
+   1) ${GRN}仅本机监听 127.0.0.1（推荐 · 零公网暴露，使用 SSH 隧道在本地浏览器打开）${RST}
+   2) 远程浏览器访问 0.0.0.0（自动开启 ECDSA HTTPS 加密 + PBKDF2 密码 + 防爆破锁定）
+EOF
+  web_load
+  local old_port="${WEB_PORT:-}" m def_m=1
+  [ "${WEB_HOST:-127.0.0.1}" != "127.0.0.1" ] && def_m=2
+  ask m "请选择监听方式" "$def_m"
+  if [ "$m" = 2 ]; then
+    WEB_HOST="0.0.0.0"
+    WEB_TLS="1"
+  else
+    WEB_HOST="127.0.0.1"
+    WEB_TLS="0"
+  fi
+
+  local a
+  while :; do
+    ask a "控制面板监听端口 (TCP)" "${WEB_PORT:-$WEB_PORT_DEFAULT}"
+    if valid_port "$a"; then break; fi
+    err "端口无效 (1-65535)"
+  done
+  if [ -n "$old_port" ] && [ "$old_port" != "$a" ]; then
+    web_fw_close "$old_port"
+  fi
+  WEB_PORT=$a
+
+  if [ -z "$WEB_PASS_HASH" ] || yesno "是否设置/重置控制台登录密码？" n; then
+    local rand_pw pw
+    rand_pw=$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))' 2>/dev/null || gen_snell_psk | cut -c1-16)
+    while :; do
+      ask pw "设置登录密码（至少 8 位，直接回车使用随机强密码）" "$rand_pw"
+      if [ "${#pw}" -ge 8 ]; then break; fi
+      err "密码长度不能少于 8 位"
+    done
+    WEB_PASS_HASH=$(web_hash_pass "$pw")
+    ok "控制台登录密码已设定为：${BLD}${pw}${RST}（请妥善保存，系统仅存储 PBKDF2-SHA256 哈希）"
+  fi
+  if [ -z "$WEB_SECRET" ]; then
+    WEB_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+  fi
+  kv_save "$WEB_ENV" WEB_HOST WEB_PORT WEB_TLS WEB_PASS_HASH WEB_SECRET
+  web_fetch_files || return 1
+  web_start
+}
+
+web_passwd() {
+  web_load
+  if [ -z "$WEB_PORT" ]; then
+    err "尚未初始化 Web 控制面板，请先运行 wgr web setup"; return 1
+  fi
+  local pw
+  while :; do
+    ask pw "请输入新的控制台登录密码（至少 8 位）" ""
+    if [ "${#pw}" -ge 8 ]; then break; fi
+    err "密码长度不能少于 8 位"
+  done
+  WEB_PASS_HASH=$(web_hash_pass "$pw")
+  WEB_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+  kv_save "$WEB_ENV" WEB_HOST WEB_PORT WEB_TLS WEB_PASS_HASH WEB_SECRET
+  systemctl is-active -q wgrelay-web 2>/dev/null && systemctl restart wgrelay-web
+  ok "控制台登录密码已更新（旧会话已自动失效）"
+}
+
+web_status_show() {
+  web_load
+  title "Web 可视化控制面板状态"
+  if systemctl is-active -q wgrelay-web 2>/dev/null; then
+    echo "  服务状态：${GRN}● 运行中 (wgrelay-web.service)${RST}"
+    echo "  监听地址：${BLD}${WEB_HOST}:${WEB_PORT}${RST}   TLS：$([ "$WEB_TLS" = 1 ] && echo "${GRN}HTTPS 已启用${RST}" || echo "${DIM}未启用（本地环回）${RST}")"
+    web_access_info
+  elif web_enabled; then
+    echo "  服务状态：${YLW}● 已停止${RST}（已配置 ${WEB_HOST}:${WEB_PORT}）"
+  else
+    echo "  服务状态：${DIM}未配置（选择「启动 / 向导配置」即可 10 秒启用）${RST}"
+  fi
+}
+
+menu_web() {
+  while :; do
+    load_all; cls; web_status_show
+    echo; hr
+    echo "  1) 启动 / 配置 Web 控制面板（设置监听方式 · 端口 · 密码）"
+    echo "  2) 重启 Web 控制面板"
+    echo "  3) 停止并关闭 Web 控制面板"
+    echo "  4) 修改控制台登录密码"
+    echo "  5) 更新 Web 控制面板前端与后端文件"
+    echo "  6) 查看运行日志（最近 30 行）"
+    echo "  0) 返回"
+    local m d=1; systemctl is-active -q wgrelay-web 2>/dev/null && d=0
+    ask m "请选择" "$d"
+    case $m in
+      1) web_setup; pause ;;
+      2) web_start; pause ;;
+      3) web_stop; pause ;;
+      4) web_passwd; pause ;;
+      5) web_fetch_files && { systemctl is-active -q wgrelay-web 2>/dev/null && systemctl restart wgrelay-web && ok "已更新并重启 Web 控制面板"; }; pause ;;
+      6) journalctl -u wgrelay-web -n 30 --no-pager 2>/dev/null || info "暂无日志"; pause ;;
+      *) return ;;
+    esac
+  done
+}
+
+# ============================================================
 #  工具箱
 # ============================================================
 menu_tools() {
@@ -5500,6 +5828,9 @@ do_update() {
     chmod 755 "$tmp"; mv -f "$tmp" "$BIN"
     ok "已更新到 v$nv（来源 $FETCHED_FROM）。远程节点会在下次「同步」时自动更新脚本"
     [ -d "$CTL" ] && serve_sync_script
+    if [ -d "$WEB_DIR" ]; then
+      web_fetch_files && { systemctl is-active -q wgrelay-web 2>/dev/null && systemctl restart wgrelay-web && ok "已同步更新并重启 Web 控制面板"; }
+    fi
   else
     rm -f "$tmp"; err "所有下载来源均失败（可设置 WGR_GH_PROXY 加速前缀后重试）"
   fi
@@ -5607,7 +5938,8 @@ menu_main() {
     echo "  ${BLD}9)${RST} 拓扑总览"
     echo "  ${BLD}10)${RST} 普通端口转发（单机 iptables 转发 / DDNS）"
     echo "  ${BLD}11)${RST} BBR 智能调优（内核/BDP 诊断 · 上下行实测优选 · 回滚）"
-    echo "  ${BLD}12)${RST} 工具箱（接入服务 · 无 GitHub 部署 · 卸载 · 更新）"
+    echo "  ${BLD}12)${RST} Web 可视化控制面板（浏览器实时流量图 · 拓扑 · 全功能管理）"
+    echo "  ${BLD}13)${RST} 工具箱（接入服务 · 无 GitHub 部署 · 卸载 · 更新）"
     echo "  ${BLD}0)${RST} 退出"
     hr
     local m d=1; [ ${#NODES[@]} -gt 0 ] && d=6
@@ -5624,7 +5956,8 @@ menu_main() {
       9) show_topology; pause ;;
       10) menu_forwards ;;
       11) menu_bbr ;;
-      12) menu_tools ;;
+      12) menu_web ;;
+      13) menu_tools ;;
       0|q) exit 0 ;;
     esac
   done
@@ -5716,6 +6049,7 @@ WireGuard-Relay v$VERSION — WireGuard + iptables 多机中转组网
   join <地址> <密钥> 被控端接入控制端（无需 SSH）
   sync              被控端立即从控制端同步
   bbr [命令]        BBR 智能调优：status | auto [节点] | bench [节点A] [节点B|--public] | profile <节点> <方案> | rollback [节点]
+  web [命令]        Web 可视化控制面板：setup | start | stop | restart | status | passwd | update
   update            更新脚本
   uninstall         卸载本机（含控制端数据）
   version           显示版本
@@ -5737,6 +6071,7 @@ main() {
     _uninstall) uninstall_local ;;
     _agent)     agent_run ;;
     _srvfw)     srv_fw ;;
+    _webfw)     web_fw ;;
     _bbr_info)      bbr_probe_local ;;
     _bbr_apply)     shift; bbr_apply_local "$@" ;;
     _bbr_rollback)  bbr_rollback_local ;;
@@ -5843,6 +6178,18 @@ main() {
             bbr_node_rollback "$tgt"
           fi ;;
         *) die "用法: wgr bbr [status [节点]|auto [节点]|profile <节点|all> <方案>|bench <节点A> [节点B|--public]|rollback [节点|all]]" ;;
+      esac ;;
+    web)
+      ctl_prepare; load_all
+      case ${2:-} in
+        "") if [ -t 0 ]; then menu_web; else web_status_show; fi ;;
+        setup) web_setup ;;
+        start|restart) web_start ;;
+        stop) web_stop ;;
+        status) web_status_show ;;
+        passwd) web_passwd ;;
+        update) web_fetch_files && { systemctl is-active -q wgrelay-web 2>/dev/null && systemctl restart wgrelay-web && ok "已更新并重启 Web 控制面板"; } ;;
+        *) die "用法: wgr web [setup|start|stop|restart|status|passwd|update]" ;;
       esac ;;
     serve)   ctl_prepare; load_all; server_setup ;;
     update)  need_root; do_update ;;
